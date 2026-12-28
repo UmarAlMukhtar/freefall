@@ -1,0 +1,538 @@
+#!/bin/sh
+set -eu
+
+freefall_root="$HOME/.local/opt/freefall"
+export FREEFALL_CLIENT="$freefall_root/bin/freefall-linux"
+export FREEFALL_PY="$freefall_root/venv/bin/python"
+export FREEFALL_CODEX_BIN=${FREEFALL_CODEX_BIN:-/usr/lib/chatgpt/resources/codex}
+export FREEFALL_APP_ID=ai.freefall.app
+
+voice_service=freefall-voice.service
+
+model_service=freefall-model.service
+backend_file="$HOME/.config/freefall/backend.env"
+
+read_backend() {
+    /usr/bin/python3 -I - "$backend_file" <<'PYTHON'
+import os
+from pathlib import Path
+import stat
+import sys
+
+path = Path(sys.argv[1])
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    print("local")
+except OSError:
+    raise SystemExit("Unable to read Freefall backend configuration.")
+else:
+    with os.fdopen(fd, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+            raise SystemExit("Freefall backend configuration must be private and user-owned.")
+        data = handle.read(100)
+    choices = {b"FREEFALL_ASSISTANT_BACKEND=local\n": "local",
+               b"FREEFALL_ASSISTANT_BACKEND=chatgpt\n": "chatgpt"}
+    if data not in choices:
+        raise SystemExit("Invalid Freefall backend configuration.")
+    print(choices[data])
+PYTHON
+}
+
+start_model() {
+    if [ "$FREEFALL_ASSISTANT_BACKEND" = local ]; then
+        if ! systemctl --user start "$model_service"; then
+            printf 'Freefall local model unavailable. Local commands can still work.\n' >&2
+        fi
+    fi
+}
+
+prepare_backend() {
+    FREEFALL_ASSISTANT_BACKEND=$(read_backend)
+    export FREEFALL_ASSISTANT_BACKEND
+}
+
+show_voice() {
+    if systemctl --user is-active --quiet "$voice_service"; then
+        exec systemctl --user kill --kill-whom=main --signal=SIGUSR1 "$voice_service"
+    fi
+    exec systemctl --user start "$voice_service"
+}
+
+talk_to_voice() {
+    if ! systemctl --user is-active --quiet "$voice_service"; then
+        systemctl --user start "$voice_service"
+    fi
+    exec /usr/bin/python3 -I - "$voice_service" "$freefall_root/gui/voice/freefall_voice.py" <<'PYTHON'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+service, script = sys.argv[1:]
+signum = signal.SIGRTMIN + 5
+
+
+def main_pid():
+    result = subprocess.run(
+        ["systemctl", "--user", "show", "--property=MainPID", "--value", service],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=2,
+    )
+    return int(result.stdout)
+
+
+try:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        pid = main_pid()
+        if pid > 1:
+            try:
+                descriptor = os.pidfd_open(pid)
+                try:
+                    proc = Path("/proc") / str(pid)
+                    argv = (proc / "cmdline").read_bytes().split(b"\0")
+                    status = (proc / "status").read_text()
+                    caught = next(
+                        line.split()[1] for line in status.splitlines() if line.startswith("SigCgt:")
+                    )
+                    # The registered handler is present only after the
+                    # coordinator has been constructed. A pidfd cannot signal
+                    # a replacement process if the service exits in this gap.
+                    if (
+                        os.fsencode(script) in argv
+                        and (int(caught, 16) & (1 << (signum - 1)))
+                        and main_pid() == pid
+                    ):
+                        signal.pidfd_send_signal(descriptor, signum)
+                        sys.exit(0)
+                finally:
+                    os.close(descriptor)
+            except (ProcessLookupError, FileNotFoundError):
+                pass
+        time.sleep(0.1)
+except (OSError, ValueError, AttributeError, StopIteration, subprocess.SubprocessError):
+    sys.exit("Could not reach the running Freefall assistant.")
+sys.exit("Freefall did not become ready for the talk shortcut. Check freefall status.")
+PYTHON
+}
+
+case "${1:-}" in
+    -h|--help)
+        cat <<'USAGE'
+Usage:
+  freefall [resume]              Start or resume the hands-free voice assistant
+  freefall talk                  Listen for one request without a wake word
+  freefall preferences           Open Assistant preferences
+  freefall settings              Open the screen assistant and manual dictation
+  freefall prompt                Open the manual screen assistant
+  freefall pause                 Pause microphone listening
+  freefall stop                  Stop the assistant for this session
+  freefall status                Show voice service status
+  freefall backend [local|chatgpt] Show or select the assistant backend
+  freefall remember-screen       Enable screen access for voice requests
+  freefall forget-screen         Clear remembered voice screen access
+  freefall screen-status          Show remembered voice screen access status
+  freefall forget-corrections     Clear spoken corrections and voice calibration
+  freefall memory list|forget ID|clear       Inspect or erase local personalization memory
+  freefall history list|search TERMS|forget ID|clear
+                                             Inspect, search or erase local chat history
+  freefall speaker status|forget             Inspect or erase your local speaker profile
+  To enroll your voice, type "enroll my voice" in the Freefall bar.
+  freefall enable                Listen now and at future Hyprland logins
+  freefall disable               Stop listening and disable login startup
+  freefall demo                  Open the offline demo
+  freefall --check               Report Linux desktop capabilities
+  freefall client --help         Show native Linux client options
+  freefall client [OPTIONS]      Connect the native client to a running brain
+  freefall COMMAND [OPTIONS]     Run a brain command, such as doctor or serve
+  freefall serve --help          Show options for starting a brain
+USAGE
+        ;;
+    service-internal)
+        prepare_backend
+        start_model
+        FREEFALL_START_PAUSED=$(/usr/bin/python3 -I - <<'PYTHON'
+import os
+from pathlib import Path
+runtime = os.environ.get("XDG_RUNTIME_DIR")
+if runtime:
+    marker = Path(runtime) / "freefall-voice-start-paused"
+    try:
+        marker.unlink()
+    except FileNotFoundError:
+        pass
+    else:
+        print("1")
+PYTHON
+)
+        export FREEFALL_START_PAUSED
+        exec /usr/bin/python3 -I -u "$freefall_root/gui/voice/freefall_voice.py"
+        ;;
+    backend)
+        if [ "$#" -eq 1 ]; then
+            read_backend
+            exit
+        fi
+        if [ "$#" -ne 2 ]; then
+            printf 'Usage: freefall backend [local|chatgpt]\n' >&2
+            exit 2
+        fi
+        case "$2" in
+            local)
+                for path in "$freefall_root/local/runtime/llama-server" \
+                    "$freefall_root/local/models/Qwen3VL-2B-Instruct-Q4_K_M.gguf" \
+                    "$freefall_root/local/models/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf"; do
+                    if [ ! -s "$path" ]; then
+                        printf 'Local model bundle is not installed.\n' >&2
+                        exit 1
+                    fi
+                done
+                ;;
+            chatgpt) ;;
+            *)
+                printf 'Invalid Freefall backend. Choose local or chatgpt.\n' >&2
+                exit 2
+                ;;
+        esac
+        /usr/bin/python3 -I - "$backend_file" "$2" <<'PYTHON'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+path, mode = Path(sys.argv[1]), sys.argv[2]
+voice = "freefall-voice.service"
+model = "freefall-model.service"
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(["systemctl", "--user", *args], check=check)
+
+
+path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+active = systemctl("is-active", "--quiet", voice, check=False).returncode == 0
+runtime = Path(os.environ["XDG_RUNTIME_DIR"]) if active else None
+paused = False
+if active:
+    try:
+        state = json.loads((runtime / "freefall-voice-state.json").read_text())
+        paused = state["state"] not in {"ready", "listening", "silent", "reconnecting"}
+    except (OSError, ValueError, KeyError, TypeError):
+        paused = True
+if active:
+    systemctl("stop", voice)
+with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+    temp = Path(handle.name)
+    os.fchmod(handle.fileno(), 0o600)
+    handle.write(f"FREEFALL_ASSISTANT_BACKEND={mode}\n".encode())
+temp.replace(path)
+if mode == "chatgpt":
+    systemctl("stop", model, check=False)
+if active:
+    if paused:
+        marker = runtime / "freefall-voice-start-paused"
+        marker.unlink(missing_ok=True)
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        os.close(fd)
+    systemctl("start", voice)
+print(mode)
+PYTHON
+        ;;
+    ""|resume)
+        show_voice
+        ;;
+    talk)
+        if [ "$#" -ne 1 ]; then
+            printf 'Usage: freefall talk\n' >&2
+            exit 2
+        fi
+        talk_to_voice
+        ;;
+    pause)
+        if systemctl --user is-active --quiet "$voice_service"; then
+            exec systemctl --user kill --kill-whom=main --signal=SIGUSR2 "$voice_service"
+        fi
+        ;;
+    stop)
+        systemctl --user stop "$voice_service"
+        systemctl --user stop "$model_service" 2>/dev/null || true
+        ;;
+    status)
+        if systemctl --user is-active --quiet "$voice_service"; then
+            /usr/bin/python3 -I - <<'PYTHON'
+import json
+import math
+import os
+import time
+from pathlib import Path
+
+try:
+    runtime_dir = os.environ["XDG_RUNTIME_DIR"]
+    status = json.loads((Path(runtime_dir) / "freefall-voice-state.json").read_text())
+    state = status["state"]
+    muted = status["muted"]
+    if state not in ("ready", "listening", "silent", "paused", "locked", "reconnecting"):
+        raise ValueError("Unknown voice state")
+    if not isinstance(muted, bool):
+        raise ValueError("Invalid mute state")
+    print(f"Assistant={state}")
+    print(f"Muted={str(muted).lower()}")
+    heartbeat = status.get("heartbeat")
+    if (isinstance(heartbeat, (int, float)) and not isinstance(heartbeat, bool)
+            and math.isfinite(heartbeat) and heartbeat > 0):
+        age = max(0, int(time.time() - heartbeat))
+        print(f"AudioHeartbeatAge={age}s")
+        if state in ("ready", "listening", "silent", "reconnecting"):
+            print(f"AudioHeartbeatStale={str(age > 40).lower()}")
+    else:
+        print("AudioHeartbeatAge=unavailable")
+except (OSError, ValueError, KeyError, TypeError):
+    print("Assistant=unavailable")
+PYTHON
+        else
+            printf 'Assistant=stopped\n'
+        fi
+        exec systemctl --user show --no-pager \
+            --property=LoadState,ActiveState,SubState,UnitFileState,Result,MainPID,NRestarts \
+            "$voice_service"
+        ;;
+    remember-screen|forget-screen|screen-status)
+        if [ "$1" != forget-screen ]; then
+            prepare_backend
+        fi
+        # Voice access has its own opt-in and restore token, separate from the
+        # manual screen assistant. Use directory-relative operations throughout.
+        /usr/bin/python3 -I - "$1" "$voice_service" <<'PYTHON'
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+command, service = sys.argv[1:]
+marker = "voice-screen-enabled"
+token = "voice-screencast-restore-token"
+state_home = Path(os.environ.get("XDG_STATE_HOME", ""))
+if not state_home.is_absolute():
+    state_home = Path.home() / ".local/state"
+directory = state_home / "freefall"
+uid = os.getuid()
+flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def trusted_file(directory_fd, name):
+    try:
+        details = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        return (stat.S_ISREG(details.st_mode) and details.st_uid == uid
+                and stat.S_IMODE(details.st_mode) == 0o600
+                and details.st_nlink == 1)
+    except FileNotFoundError:
+        return False
+
+
+def marker_enabled(directory_fd):
+    if not trusted_file(directory_fd, marker):
+        return False
+    with os.fdopen(os.open(marker, flags | os.O_NONBLOCK, dir_fd=directory_fd), "rb") as file:
+        return file.read(3) == b"1\n"
+
+
+def systemctl(*args, check=True):
+    return subprocess.run(["systemctl", "--user", *args, service], check=check)
+
+
+def muted():
+    try:
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+        status = json.loads((runtime / "freefall-voice-state.json").read_text())
+        return status["muted"] is not False
+    except (OSError, ValueError, KeyError, TypeError):
+        return True
+
+
+def handle_access():
+    if command == "remember-screen":
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        directory_fd = os.open(directory, flags | os.O_DIRECTORY)
+    except FileNotFoundError:
+        if command == "screen-status":
+            print("Voice screen access: disabled.")
+            return
+        if command == "forget-screen":
+            # Stop any ongoing request even when the marker is already absent.
+            forget(None)
+            return
+        raise
+    with open_directory(directory_fd):
+        details = os.fstat(directory_fd)
+        directory_mode = stat.S_IMODE(details.st_mode)
+        if command == "remember-screen" and details.st_uid == uid and directory_mode in (0o750, 0o755):
+            os.fchmod(directory_fd, 0o700)
+            directory_mode = 0o700
+        if details.st_uid != uid or directory_mode & 0o077:
+            raise ValueError("Voice screen state directory must be private and user-owned.")
+        if command == "remember-screen":
+            fcntl.flock(directory_fd, fcntl.LOCK_EX)
+            if not marker_enabled(directory_fd):
+                fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                             0o600, dir_fd=directory_fd)
+                with os.fdopen(fd, "wb") as file:
+                    os.fchmod(file.fileno(), 0o600)
+                    file.write(b"1\n")
+            print("Voice screen access enabled. Make a voice request about your screen,")
+            print('check "Remember this choice for future requests", and select a display once.')
+            if os.environ.get("FREEFALL_ASSISTANT_BACKEND") == "local":
+                print("Screen-related requests process the entire selected display on this computer,")
+            else:
+                print("Screen-related requests share the entire selected display with ChatGPT,")
+            print("and can use focused-app accessibility and actions on demand.")
+            print("The desktop portal controls whether a grant is accepted or restored.")
+        elif command == "screen-status":
+            if os.environ.get("FREEFALL_ASSISTANT_BACKEND") == "local":
+                print("Screen request processing: local model on this computer.")
+            else:
+                print("Screen request processing: ChatGPT.")
+            if not marker_enabled(directory_fd):
+                print("Voice screen access: disabled.")
+            elif trusted_file(directory_fd, token):
+                print("Voice screen access: enabled. Restore token saved.")
+                print("The portal must still accept the saved token.")
+            else:
+                print("Voice screen access: enabled. Awaiting a saved portal restore token.")
+        else:
+            forget(directory_fd)
+
+
+def forget(directory_fd):
+    active = systemctl("is-active", "--quiet", check=False).returncode == 0
+    restart = active and not muted()
+    systemctl("stop")
+    if directory_fd is not None:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        for name in (marker, token):
+            try:
+                os.unlink(name, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        fcntl.flock(directory_fd, fcntl.LOCK_UN)
+    if restart:
+        systemctl("start")
+    elif active:
+        print("Voice assistant remains stopped. Use freefall resume to resume listening.")
+    print("Remembered voice screen access cleared. Manual screen mode is controlled separately.")
+
+
+@contextmanager
+def open_directory(fd):
+    try:
+        yield
+    finally:
+        os.close(fd)
+
+
+try:
+    handle_access()
+except (OSError, ValueError, subprocess.CalledProcessError):
+    print("Unable to update or inspect voice screen access safely.", file=sys.stderr)
+    sys.exit(1)
+PYTHON
+        ;;
+    memory)
+        shift
+        exec /usr/bin/python3 -I "$freefall_root/gui/voice/personal_memory.py" "$@"
+        ;;
+    history)
+        shift
+        exec /usr/bin/python3 -I "$freefall_root/gui/voice/chat_history.py" "$@"
+        ;;
+    speaker)
+        shift
+        exec "$freefall_root/wake/venv/bin/python" -I "$freefall_root/gui/voice/speaker.py" "$@"
+        ;;
+    forget-corrections)
+        exec /usr/bin/python3 -I - "$freefall_root/gui/voice" <<'PYTHON'
+import importlib
+import sys
+
+sys.path.insert(0, sys.argv[1])
+failed = False
+for module, description in (
+    ("speech_names", "Spoken app-name corrections"),
+    ("command_learning", "Spoken command corrections"),
+    ("accent", "Voice calibration"),
+):
+    try:
+        success = importlib.import_module(module).forget()
+    except Exception:
+        success = False
+    if success:
+        print(f"{description} cleared.")
+    else:
+        print(f"Unable to clear {description.lower()} safely.", file=sys.stderr)
+        failed = True
+sys.exit(int(failed))
+PYTHON
+        ;;
+    enable)
+        systemctl --user enable "$voice_service"
+        show_voice
+        ;;
+    disable)
+        systemctl --user disable --now "$voice_service"
+        systemctl --user stop "$model_service" 2>/dev/null || true
+        ;;
+    preferences)
+        if [ "$#" -ne 1 ]; then
+            printf 'Usage: freefall preferences\n' >&2
+            exit 2
+        fi
+        exec /usr/bin/python3 -I "$freefall_root/gui/voice/preferences.py" --window
+        ;;
+    prompt|settings|demo)
+        prepare_backend
+        if [ "${1:-}" = demo ]; then
+            export FREEFALL_DEMO=1
+        else
+            start_model
+        fi
+        cd "$freefall_root"
+        # The local server releases its weights on idle.
+        exec /usr/bin/python3 -I "$freefall_root/gui/prompt.py"
+        ;;
+    --check)
+        exec "$FREEFALL_CLIENT" "$@"
+        ;;
+    client)
+        shift
+        case "${1:-}" in
+            -h|--help)
+                cat <<'USAGE'
+Usage: freefall client [--brain URL] [--text TEXT]
+                       [--mode dry-run|background|guide] [--private NAME|pid:N]
+                       [--seconds N] [--fake]
+
+Dry-run is the default. Background requires --private and a working stop shortcut.
+Omit --text to check the connection. Use --fake to run without desktop capture.
+USAGE
+                exit 0
+                ;;
+        esac
+        exec "$FREEFALL_CLIENT" "$@"
+        ;;
+    *)
+        exec "$freefall_root/venv/bin/freefall" "$@"
+        ;;
+esac

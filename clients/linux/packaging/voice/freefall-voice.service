@@ -1,0 +1,27 @@
+[Unit]
+Description=Freefall local voice assistant
+After=graphical-session.target
+PartOf=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=6
+
+[Service]
+Type=exec
+Environment=FREEFALL_CLIENT=%h/.local/opt/freefall/bin/freefall-linux
+Environment=FREEFALL_PY=%h/.local/opt/freefall/venv/bin/python
+Environment=FREEFALL_CODEX_BIN=/usr/lib/chatgpt/resources/codex
+Environment=FREEFALL_APP_ID=ai.freefall.app
+ExecStartPre=/usr/bin/python3 -I "%h/.local/opt/freefall/gui/voice/wait_for_session.py"
+ExecStart="%h/.local/bin/freefall" service-internal
+Restart=on-failure
+RestartSec=5s
+KillMode=control-group
+LimitCORE=0
+TimeoutStartSec=45s
+TimeoutStopSec=8s
+StandardInput=null
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=hyprland-session.target

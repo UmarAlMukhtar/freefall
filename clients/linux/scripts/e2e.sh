@@ -73,7 +73,8 @@ sleep 0.5
 
 start_fixture() { # status name color x y
   rm -f "$1"
-  "$FIXTURE_PYTHON" "$ROOT/clients/linux/fixtures/gtk_fixture.py" "$1" --name "$2" --color "$3" --at "$4" "$5" \
+  # Use stable widget colors so the privacy test can distinguish the fixture windows.
+  GTK_THEME=Adwaita:dark "$FIXTURE_PYTHON" "$ROOT/clients/linux/fixtures/gtk_fixture.py" "$1" --name "$2" --color "$3" --at "$4" "$5" \
     >"$1.log" 2>&1 &
   PIDS+=($!)
   for _ in $(seq 200); do

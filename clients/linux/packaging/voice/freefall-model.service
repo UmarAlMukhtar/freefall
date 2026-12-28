@@ -1,0 +1,20 @@
+[Unit]
+Description=Freefall private local vision model
+PartOf=graphical-session.target
+
+[Service]
+Type=exec
+RuntimeDirectory=freefall-model
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=LD_LIBRARY_PATH=%h/.local/opt/freefall/local/runtime
+ExecStart="%h/.local/opt/freefall/local/runtime/llama-server" --model "%h/.local/opt/freefall/local/models/Qwen3VL-2B-Instruct-Q4_K_M.gguf" --mmproj "%h/.local/opt/freefall/local/models/mmproj-Qwen3VL-2B-Instruct-Q8_0.gguf" --host "%t/freefall-model/brain.sock" -t 6 -c 8192 -np 1 --jinja --no-webui --no-warmup --sleep-idle-seconds 180 --alias qwen3-vl-2b --image-max-tokens 256 -ngl 99 --cache-ram 0
+StandardInput=null
+StandardOutput=null
+StandardError=null
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+LimitCORE=0
+KillMode=control-group
+Restart=on-failure
+RestartSec=5s

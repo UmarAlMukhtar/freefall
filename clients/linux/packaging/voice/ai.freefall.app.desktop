@@ -1,0 +1,25 @@
+[Desktop Entry]
+Type=Application
+Name=Freefall
+Comment=Say Freefall to ask questions or act on your screen
+Exec="@FREEFALL_BIN@"
+Icon=ai.freefall.app
+Terminal=false
+Categories=Utility;
+Actions=Settings;Pause;Resume;Demo;
+
+[Desktop Action Settings]
+Name=Open Manual Assistant
+Exec="@FREEFALL_BIN@" settings
+
+[Desktop Action Pause]
+Name=Pause Microphone
+Exec="@FREEFALL_BIN@" pause
+
+[Desktop Action Resume]
+Name=Resume Listening
+Exec="@FREEFALL_BIN@" resume
+
+[Desktop Action Demo]
+Name=Offline Demo
+Exec="@FREEFALL_BIN@" demo

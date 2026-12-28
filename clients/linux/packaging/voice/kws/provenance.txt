@@ -1,0 +1,7 @@
+English keyword-spotting models: k2-fsa/sherpa-onnx KWS release (Apache 2.0 per bundled README)
+Archive: https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2
+Release metadata: https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/kws-models
+Asset size: 17,626,723 bytes, matched GitHub release metadata. No upstream asset digest available; archive pinned by its observed SHA-256.
+Full precision encoder, decoder and joiner used. Model filenames standardized locally.
+Python environment: CPython 3.13, tested runtime assets installed using CPython 3.13.16.
+requirements.txt records resolved package versions from uv pip freeze. model.sha256 records each runtime file.

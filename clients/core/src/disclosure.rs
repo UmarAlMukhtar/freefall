@@ -102,7 +102,9 @@ pub fn recipient(spec: &str, base_url: &dyn Fn(&str) -> Option<String>) -> Optio
     let (vendor, rest) = spec.split_once(':').unwrap_or((spec, ""));
     let vendor = vendor.trim().to_ascii_lowercase();
     let rest = rest.trim();
-    if OFFLINE.contains(&vendor.as_str()) {
+    // This pinned provider uses only the private local Unix socket. Do not
+    // classify other models or arbitrary desk-local provider names as offline.
+    if spec == "desk-local:qwen3-vl-2b" || OFFLINE.contains(&vendor.as_str()) {
         return None;
     }
     if vendor == "structured" {
@@ -250,6 +252,23 @@ mod tests {
         assert_eq!(recipients(&c, &none), ["Anthropic", "OpenAI"]);
         let local = created("ollama:qwen2.5vl:7b", "local", "off", false);
         assert!(recipients(&local, &none).is_empty());
+    }
+
+    #[test]
+    fn only_the_pinned_desk_local_provider_stays_on_this_computer() {
+        let local = created("desk-local:qwen3-vl-2b", "local", "off", false);
+        assert!(recipients(&local, &none).is_empty());
+
+        for spec in [
+            "desk-local",
+            "desk-local:other-model",
+            "desk-local:qwen3-vl-2b:remote",
+            "desk-local:qwen3-vl-2b/other",
+            "desk-local:qwen3-vl-2b?url=remote.example",
+        ] {
+            assert_eq!(recipient(spec, &none).as_deref(), Some("desk-local"));
+        }
+        assert_eq!(recipient("qwen:qwen3-vl-2b", &none).as_deref(), Some("Alibaba Cloud"));
     }
 
     #[test]

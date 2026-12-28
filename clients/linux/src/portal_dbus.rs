@@ -7,8 +7,15 @@
 //! `pipewire` feature.
 
 use std::collections::HashMap;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::rc::Rc;
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use freefall_client_core::backend::{Capture, Frame, Input};
@@ -22,7 +29,7 @@ use zbus::zvariant::{ObjectPath, OwnedFd, OwnedObjectPath, OwnedValue, Value};
 use crate::input::{self, Op};
 use crate::keysyms;
 use crate::monitor;
-use crate::pixels::{self, Canvas, PixelFormat};
+use crate::pixels::{self, Canvas};
 use crate::portal::{self, DESTINATION, OBJECT, Stream};
 use crate::restore;
 
@@ -134,22 +141,147 @@ impl Portal {
         Self::session_handle(&r)
     }
 
+    /// Tell the portal which app this connection is (by its desktop file
+    /// name). Must come before any other portal call on the connection.
+    pub fn register(&self, app_id: &str) -> Result<(), String> {
+        self.conn
+            .call_method(
+                Some(DESTINATION),
+                OBJECT,
+                Some("org.freedesktop.host.portal.Registry"),
+                "Register",
+                &(app_id, Options::new()),
+            )
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    /// Whether the desktop portal service answers at all.
+    pub fn reachable(&self) -> Result<(), String> {
+        self.conn
+            .call_method(
+                Some(DESTINATION),
+                OBJECT,
+                Some("org.freedesktop.DBus.Peer"),
+                "Ping",
+                &(),
+            )
+            .map(|_| ())
+            .map_err(e)
+    }
+
+    /// A u32 property of a portal interface (`version`, `AvailableSourceTypes`);
+    /// None when the portal lacks it.
+    pub fn property_u32(&self, iface: &str, name: &str) -> Option<u32> {
+        let msg = self
+            .conn
+            .call_method(
+                Some(DESTINATION),
+                OBJECT,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(iface, name),
+            )
+            .ok()?;
+        let v: OwnedValue = msg.body().deserialize().ok()?;
+        parse_u32(&v)
+    }
+
+    fn screencast_caps(&self) -> (u32, u32) {
+        let Ok(msg) = self.conn.call_method(
+            Some(DESTINATION),
+            OBJECT,
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &("org.freedesktop.portal.ScreenCast",),
+        ) else {
+            return (0, 0);
+        };
+        let Ok(props): Result<HashMap<String, OwnedValue>, _> = msg.body().deserialize() else {
+            return (0, 0);
+        };
+        let version = props.get("version").and_then(|v| parse_u32(v)).unwrap_or(0);
+        let cursor_modes = props
+            .get("AvailableCursorModes")
+            .and_then(|v| parse_u32(v))
+            .unwrap_or(0);
+        (version, cursor_modes)
+    }
+
     /// Start a screencast (and, for drive mode, remote input in the same
     /// session). `private` is the `--private` name in Private mode (a window
     /// source), None for full screen. Shows the compositor's picker unless a
     /// saved restore token for this kind of session still works (public
     /// #2608, `restore`).
     pub fn start(mut self, private: Option<&str>, remote: bool) -> Result<PortalSession, String> {
+        let env = |key: &str| std::env::var(key).ok();
+        let voice = portal::voice_portal(private.is_some(), remote, &env);
+        if voice {
+            match self.register("ai.freefall.app") {
+                Err(why) if !why.contains("UnknownMethod") && !why.contains("UnknownInterface") => return Err(why),
+                _ => {}
+            }
+            let (version, _) = self.screencast_caps();
+            let store = portal::voice_restore_token_path(&env)
+                .filter(|_| portal::supports_persist_mode(version))
+                .as_deref()
+                .and_then(VoiceTokenStore::open);
+            let saved = store.as_ref().and_then(VoiceTokenStore::consume);
+            eprintln!(
+                "{}",
+                if saved.is_some() {
+                    portal::VOICE_RESTORING
+                } else {
+                    portal::VOICE_CHOOSE
+                }
+            );
+            let (session, token) = self.start_once(false, false, saved.as_deref(), store.is_some(), true)?;
+            let remembered = store
+                .as_ref()
+                .is_some_and(|store| token.as_deref().is_some_and(|token| store.save(token)));
+            eprintln!(
+                "{}",
+                if remembered {
+                    portal::VOICE_REMEMBERED
+                } else {
+                    portal::VOICE_ONCE
+                }
+            );
+            return Ok(session);
+        }
         let key = restore::Key::new(remote, private);
-        let store = restore::store_for(&key);
+        let store = portal::restore_token_path(&env).and_then(|_| restore::store_for(&key));
         let (session, restored) = restore::start_with(store.as_ref(), &key, |token| {
-            self.start_once(private.is_some(), remote, token)
+            self.start_once(private.is_some(), remote, token, store.is_some(), false)
         })?;
         // A remembered window skips the picker: say which, and how to pick again.
         if let (true, Some(s)) = (restored, &store)
             && let Some(line) = restore::restored_line(&key, s)
         {
             println!("{line}");
+        }
+        Ok(session)
+    }
+
+    /// Reuse only a valid, explicitly enabled voice monitor grant.
+    #[cfg(feature = "pipewire")]
+    pub(crate) fn start_review(mut self) -> Result<PortalSession, String> {
+        let path = review_token_path().ok_or("Voice screen sharing is disabled.")?;
+        match self.register("ai.freefall.app") {
+            Err(why) if !why.contains("UnknownMethod") && !why.contains("UnknownInterface") => return Err(why),
+            _ => {}
+        }
+        if !portal::supports_persist_mode(self.screencast_caps().0) {
+            return Err("The portal cannot restore a screen grant.".into());
+        }
+        let store = VoiceTokenStore::open(&path).ok_or("The voice screen grant is unavailable.")?;
+        let saved = store
+            .consume()
+            .ok_or("Remember screen access in Freefall settings first.")?;
+        eprintln!("{}", portal::VOICE_RESTORING);
+        let (session, replacement) = self.start_once(false, false, Some(&saved), true, true)?;
+        if let Some(token) = replacement {
+            store.save(&token);
         }
         Ok(session)
     }
@@ -161,9 +293,11 @@ impl Portal {
         private: bool,
         remote: bool,
         restore_token: Option<&str>,
+        persist: bool,
+        voice: bool,
     ) -> Result<(PortalSession, Option<String>), String> {
         let session = self.create_session(if remote { RD } else { SC })?;
-        let started = self.select_and_start(&session, private, remote, restore_token);
+        let started = self.select_and_start(&session, private, remote, restore_token, persist, voice);
         if started.is_err() {
             // A session left open would keep its grant (and an indicator).
             close_session(&self.conn, &session);
@@ -186,6 +320,8 @@ impl Portal {
         private: bool,
         remote: bool,
         restore_token: Option<&str>,
+        persist: bool,
+        voice: bool,
     ) -> Result<(Stream, OwnedFd, Option<String>), String> {
         let handle = ObjectPath::from(session);
         if remote {
@@ -193,42 +329,39 @@ impl Portal {
             let mut o = Options::new();
             o.insert("handle_token", Value::from(token.as_str()));
             o.insert("types", Value::from(portal::DEVICE_KEYBOARD | portal::DEVICE_POINTER));
-            add_restore(&mut o, remote, restore::Step::SelectDevices, restore_token);
+            if persist {
+                add_restore(&mut o, remote, restore::Step::SelectDevices, restore_token);
+            }
             self.request(RD, "SelectDevices", &token, &(&handle, o))?;
         }
-        let sources = |token: &str, cursor: bool| {
-            let mut o = Options::new();
-            o.insert("handle_token", Value::from(token.to_string()));
-            o.insert("types", Value::from(portal::source_type(private)));
-            o.insert("multiple", Value::from(false));
-            if cursor {
-                o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
-            }
-            add_restore(&mut o, remote, restore::Step::SelectSources, restore_token);
-            o
-        };
+        let (_, cursor_modes) = self.screencast_caps();
+        let cursor = portal::supports_embedded_cursor(cursor_modes);
         let token = self.token();
-        if self
-            .request(SC, "SelectSources", &token, &(&handle, sources(&token, true)))
-            .is_err()
-        {
-            // Some backends do not offer an embedded cursor: ask without it.
-            let token = self.token();
-            self.request(SC, "SelectSources", &token, &(&handle, sources(&token, false)))?;
+        let mut o = Options::new();
+        o.insert("handle_token", Value::from(token.as_str()));
+        o.insert("types", Value::from(portal::source_type(private)));
+        o.insert("multiple", Value::from(false));
+        if cursor {
+            o.insert("cursor_mode", Value::from(portal::CURSOR_EMBEDDED));
         }
+        if persist {
+            add_restore(&mut o, remote, restore::Step::SelectSources, restore_token);
+        }
+        self.request(SC, "SelectSources", &token, &(&handle, o))?;
+
         let token = self.token();
         let mut o = Options::new();
         o.insert("handle_token", Value::from(token.as_str()));
         let results = self.request(if remote { RD } else { SC }, "Start", &token, &(&handle, "", o))?;
         let streams = results.get("streams").map(|v| parse_streams(v)).unwrap_or_default();
-        let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
-        if private && stream.source_type.is_some_and(|t| t != portal::SOURCE_WINDOW) {
-            return Err("Private mode needs a window, and a whole screen was picked".into());
+        if voice {
+            portal::validate_voice_streams(&streams)?;
         }
-        let new_token = results.get("restore_token").and_then(|v| match &**v {
-            Value::Str(s) => Some(s.to_string()),
-            _ => None,
-        });
+        let stream = streams.into_iter().next().ok_or("the portal started no stream")?;
+        if private {
+            portal::validate_private_source(&stream)?;
+        }
+        let new_token = parse_restore_token(&results);
         let fd: OwnedFd = self
             .conn
             .call_method(
@@ -271,6 +404,216 @@ fn close_session(conn: &Connection, handle: &OwnedObjectPath) {
     );
 }
 
+fn parse_u32(v: &Value) -> Option<u32> {
+    let v = if let Value::Value(inner) = v { &**inner } else { v };
+    match v {
+        Value::U32(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn parse_restore_token(results: &HashMap<String, OwnedValue>) -> Option<String> {
+    let raw = results.get("restore_token")?;
+    let val = if let Value::Value(inner) = &**raw {
+        &**inner
+    } else {
+        &**raw
+    };
+    match val {
+        Value::Str(s) => portal::sanitize_restore_token(s.as_str()),
+        _ => None,
+    }
+}
+
+fn is_real_dir(dir: &Path) -> bool {
+    fs::symlink_metadata(dir)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn load_restore_token(path: &Path) -> Option<String> {
+    let parent = path.parent()?;
+    if !is_real_dir(parent) {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    let max_bytes = (portal::MAX_RESTORE_TOKEN_LEN + 64) as u64;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let opened = file.metadata().ok()?;
+    if !opened.file_type().is_file()
+        || opened.dev() != meta.dev()
+        || opened.ino() != meta.ino()
+        || opened.len() > max_bytes
+    {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(max_bytes + 1).read_to_string(&mut raw).ok()?;
+    if raw.len() as u64 > max_bytes {
+        return None;
+    }
+    portal::sanitize_restore_token(&raw)
+}
+
+#[cfg(feature = "pipewire")]
+pub(crate) fn review_token_path() -> Option<std::path::PathBuf> {
+    let env = |key: &str| std::env::var(key).ok();
+    if !portal::voice_portal(false, false, &env) {
+        return None;
+    }
+    let path = portal::voice_restore_token_path(&env)?;
+    let parent = fs::symlink_metadata(path.parent()?).ok()?;
+    let uid = fs::metadata("/proc/self").ok()?.uid();
+    if !parent.is_dir() || parent.uid() != uid || parent.mode() & 0o777 != 0o700 {
+        return None;
+    }
+    let marker = path.with_file_name("voice-screen-enabled");
+    let entry = fs::symlink_metadata(&marker).ok()?;
+    if !entry.is_file() || entry.mode() & 0o777 != 0o600 || entry.uid() != uid || entry.nlink() != 1 {
+        return None;
+    }
+    let file = File::open(marker).ok()?;
+    let opened = file.metadata().ok()?;
+    if entry.dev() != opened.dev() || entry.ino() != opened.ino() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(3).read_to_end(&mut bytes).ok()?;
+    (bytes == b"1\n").then_some(path)
+}
+
+#[cfg(feature = "pipewire")]
+pub(crate) fn review_grant_available() -> bool {
+    let Some(path) = review_token_path() else { return false };
+    let Ok(uid) = fs::metadata("/proc/self").map(|entry| entry.uid()) else {
+        return false;
+    };
+    fs::symlink_metadata(&path)
+        .is_ok_and(|entry| entry.is_file() && entry.uid() == uid && entry.mode() & 0o777 == 0o600 && entry.nlink() == 1)
+        && load_restore_token(&path).is_some()
+}
+
+fn save_restore_token(path: &Path, token: &str) {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+    let Some(token) = portal::sanitize_restore_token(token) else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    match fs::symlink_metadata(parent) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return,
+        Err(_) => {
+            if DirBuilder::new().recursive(true).mode(0o700).create(parent).is_err() {
+                return;
+            }
+            if !is_real_dir(parent) {
+                return;
+            }
+        }
+    }
+    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+    let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".screencast-restore-token.{}.{seq}.tmp", std::process::id()));
+    let write_ok = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(token.as_bytes())?;
+            f.sync_all()
+        })
+        .is_ok();
+    if !write_ok || fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn clear_restore_token(path: &Path) {
+    if path.parent().is_some_and(is_real_dir) {
+        let _ = fs::remove_file(path);
+    }
+}
+
+// Lock the private directory for the complete voice grant transaction. Linux
+// flock locks are released by the kernel even when the client is killed;
+// the directory inode never changes during token rotation.
+unsafe extern "C" {
+    fn flock(fd: i32, operation: i32) -> i32;
+    fn geteuid() -> u32;
+}
+
+struct VoiceTokenStore {
+    _lock: File,
+    path: std::path::PathBuf,
+}
+
+impl VoiceTokenStore {
+    fn open(path: &Path) -> Option<Self> {
+        let parent = path.parent()?;
+        match fs::symlink_metadata(parent) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                DirBuilder::new().recursive(true).mode(0o700).create(parent).ok()?;
+            }
+            Err(_) => return None,
+            Ok(_) => {}
+        }
+        let metadata = fs::symlink_metadata(parent).ok()?;
+        let uid = unsafe { geteuid() };
+        if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o777 != 0o700 {
+            return None;
+        }
+        let lock = File::open(parent).ok()?;
+        let opened = lock.metadata().ok()?;
+        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
+            return None;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        if unsafe { flock(lock.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return None;
+        }
+        match fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o777 != 0o600 || meta.nlink() != 1 => {
+                return None;
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return None,
+            _ => {}
+        }
+        Some(Self {
+            _lock: lock,
+            path: path.into(),
+        })
+    }
+
+    fn consume(&self) -> Option<String> {
+        let token = load_restore_token(&self.path);
+        // The portal restore token is single-use. Remove it before sending
+        // it, so cancellation or interruption cannot resurrect the old grant.
+        fs::remove_file(&self.path).ok()?;
+        self._lock.sync_all().ok()?;
+        token
+    }
+
+    fn save(&self, token: &str) -> bool {
+        // If consumption failed, never overwrite or claim the existing grant.
+        if fs::symlink_metadata(&self.path).is_ok() {
+            return false;
+        }
+        save_restore_token(&self.path, token);
+        if self._lock.sync_all().is_err() {
+            clear_restore_token(&self.path);
+            return false;
+        }
+        load_restore_token(&self.path).as_deref() == Some(token)
+    }
+}
+
 fn parse_streams(v: &Value) -> Vec<Stream> {
     let v = if let Value::Value(inner) = v { &**inner } else { v };
     let Value::Array(items) = v else { return Vec::new() };
@@ -298,6 +641,9 @@ fn parse_streams(v: &Value) -> Vec<Stream> {
                 (Value::Str(k), v) if k.as_str() == "position" => stream.position = pair(v),
                 (Value::Str(k), v) if k.as_str() == "size" => stream.size = pair(v),
                 (Value::Str(k), Value::U32(t)) if k.as_str() == "source_type" => stream.source_type = Some(*t),
+                (Value::Str(k), Value::Str(id)) if k.as_str() == "mapping_id" => {
+                    stream.mapping_id = Some(id.to_string())
+                }
                 (Value::Str(k), Value::U64(n)) if k.as_str() == "pipewire-serial" => stream.serial = Some(*n),
                 _ => {}
             }
@@ -368,18 +714,12 @@ impl Drop for PortalSession {
 
 // ------------------------------------------------------------------ frames
 
-/// The newest frame PipeWire delivered.
-#[derive(Debug, Clone)]
-pub struct RawFrame {
-    pub width: u32,
-    pub height: u32,
-    pub stride: usize,
-    pub format: PixelFormat,
-    pub data: Vec<u8>,
-}
+pub use crate::frames::RawFrame;
 
 pub trait FrameSource {
-    fn latest(&self) -> Option<RawFrame>;
+    fn latest(&self) -> Result<Option<RawFrame>, String>;
+    fn latest_size(&self) -> Result<Option<[u32; 2]>, String>;
+    fn wait_frame(&self, timeout: Duration) -> Result<RawFrame, String>;
 }
 
 /// Capture over a portal stream.
@@ -388,23 +728,42 @@ pub struct PortalCapture {
     frames: Box<dyn FrameSource>,
     /// Private mode: the app instance the user picked the window for.
     target: Option<TargetBinding>,
+    /// Last known valid frame dimensions, so `display_bounds` remains defined
+    /// during a resize or after stream termination and `grab` surfaces the real
+    /// stream error instead of `"unknown display"`.
+    last_size: [u32; 2],
+    /// Frame snapshot captured by [`Capture::refresh`] so `display_bounds`,
+    /// `windows`, and `grab` all observe the same frame dimensions in one cycle.
+    pending: Option<Result<RawFrame, String>>,
 }
 
 impl PortalCapture {
-    pub fn new(session: Rc<PortalSession>, frames: Box<dyn FrameSource>, target: Option<TargetBinding>) -> Self {
-        PortalCapture {
+    /// Wait for the stream's first valid frame so display dimensions and scale
+    /// are known before the session starts.
+    pub fn new(
+        session: Rc<PortalSession>,
+        frames: Box<dyn FrameSource>,
+        target: Option<TargetBinding>,
+    ) -> Result<Self, String> {
+        let first = frames.wait_frame(portal::FIRST_FRAME_TIMEOUT)?;
+        Ok(PortalCapture {
             session,
             frames,
             target,
+            last_size: [first.width, first.height],
+            pending: None,
+        })
+    }
+
+    fn frame_size(&self) -> [u32; 2] {
+        if let Some(Ok(ref f)) = self.pending {
+            return [f.width, f.height];
         }
+        self.frames.latest_size().ok().flatten().unwrap_or(self.last_size)
     }
 
-    fn frame_size(&self) -> Option<[u32; 2]> {
-        self.frames.latest().map(|f| [f.width, f.height])
-    }
-
-    fn bounds(&self) -> Option<[f64; 4]> {
-        let b = self.session.stream.bounds(self.frame_size())?;
+    fn bounds_for(&self, size: [u32; 2]) -> Option<[f64; 4]> {
+        let b = self.session.stream.bounds(Some(size))?;
         // A window stream is its own display: origin at 0,0.
         Some(if self.target.is_some() {
             [0.0, 0.0, b[2], b[3]]
@@ -412,12 +771,27 @@ impl PortalCapture {
             b
         })
     }
+
+    fn bounds(&self) -> Option<[f64; 4]> {
+        self.bounds_for(self.frame_size())
+    }
 }
 
 impl Capture for PortalCapture {
+    fn refresh(&mut self) {
+        let next = self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT);
+        if let Ok(ref frame) = next {
+            self.last_size = [frame.width, frame.height];
+        }
+        self.pending = Some(next);
+    }
+
     fn displays(&self) -> Vec<DisplayInfo> {
-        let Some(b) = self.bounds() else { return Vec::new() };
-        let scale = self.frame_size().map(|f| f[0] as f64 / b[2]).unwrap_or(1.0);
+        let size = self.frame_size();
+        let Some(b) = self.bounds_for(size) else {
+            return Vec::new();
+        };
+        let scale = size[0] as f64 / b[2];
         vec![DisplayInfo {
             id: 1,
             width_pt: b[2],
@@ -433,14 +807,18 @@ impl Capture for PortalCapture {
 
     fn windows(&self) -> Vec<WindowInfo> {
         match self.target {
-            Some(t) => portal::private_window(&self.session.stream, t, self.frame_size()),
+            Some(t) => portal::private_window(&self.session.stream, t, Some(self.frame_size())),
             None => Vec::new(),
         }
     }
 
     fn grab(&mut self, _display: u32, plan: &CapturePlan) -> Result<Frame, String> {
-        let f = self.frames.latest().ok_or("no frame from the compositor yet")?;
-        let bounds = self.bounds().ok_or("unknown stream size")?;
+        let f = match self.pending.take() {
+            Some(res) => res?,
+            None => self.frames.wait_frame(portal::REFRESH_FRAME_TIMEOUT)?,
+        };
+        self.last_size = [f.width, f.height];
+        let bounds = self.bounds_for([f.width, f.height]).ok_or("unknown stream size")?;
         let rgb = pixels::to_rgb(&f.data, f.width, f.height, f.stride, f.format)?;
         let full = Canvas {
             width: f.width,
@@ -543,9 +921,34 @@ impl Input for RemoteInput {
 // ------------------------------------------------------------------ stop shortcut
 
 /// Bind the stop shortcut through the GlobalShortcuts portal and report its
-/// activations from a thread: the keys the compositor bound. Fails when the
-/// portal backend lacks it or binds no keys.
-pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, String> {
+/// activations from a thread. Fails when the portal backend lacks it.
+///
+/// Keys the compositor reports count at once. Without them (Hyprland's portal
+/// never reports them) and with `confirm`, one press within
+/// `CONFIRM_SECONDS` proves the shortcut works; that press stops nothing.
+pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>, confirm: bool) -> Result<String, String> {
+    start_shortcut_monitor_with(tx, confirm, false, || {})
+}
+
+/// Voice waits for an unreported physical shortcut and stops if its portal binding is lost.
+pub fn start_voice_shortcut_monitor(tx: Sender<monitor::Signal>, on_wait: impl FnOnce()) -> Result<(), String> {
+    start_shortcut_monitor_with(tx, true, true, on_wait).map(|_| ())
+}
+
+type ShortcutSenders = Arc<Mutex<Option<(Sender<monitor::Signal>, Sender<()>)>>>;
+
+fn disconnect_shortcut(senders: &ShortcutSenders) {
+    if let Ok(mut senders) = senders.lock() {
+        senders.take();
+    }
+}
+
+fn start_shortcut_monitor_with(
+    tx: Sender<monitor::Signal>,
+    confirm: bool,
+    voice: bool,
+    on_wait: impl FnOnce(),
+) -> Result<String, String> {
     const GS: &str = "org.freedesktop.portal.GlobalShortcuts";
     let mut p = Portal::connect()?;
     // An unsandboxed client must name an app id on the bus before it can bind
@@ -553,18 +956,42 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, Str
     // #906). Registering must be the connection's first portal call, and it
     // is best-effort: older portals have no Registry (monitor::bind_error).
     let app_id = monitor::app_id(std::env::var("FREEFALL_APP_ID").ok());
-    let registered = p
-        .conn
-        .call_method(
-            Some(DESTINATION),
-            OBJECT,
-            Some("org.freedesktop.host.portal.Registry"),
-            "Register",
-            &(app_id.as_str(), Options::new()),
-        )
-        .map(|_| ())
-        .map_err(e);
-    let session = p.create_session(GS)?;
+    let registered = p.register(&app_id);
+    // Watch ownership before creating a long-lived session, including changes
+    // while the compositor's binding dialog is open.
+    let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
+        .destination(DESTINATION)
+        .map_err(e)?
+        .path(OBJECT)
+        .map_err(e)?
+        .interface(GS)
+        .map_err(e)?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .map_err(e)?;
+    let owner_changed = if voice {
+        Some(proxy.receive_owner_changed().map_err(e)?)
+    } else {
+        None
+    };
+    let session = p
+        .create_session(GS)
+        .map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
+    let session_closed = if voice {
+        let session_proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
+            .destination(DESTINATION)
+            .map_err(e)?
+            .path(session.clone())
+            .map_err(e)?
+            .interface("org.freedesktop.portal.Session")
+            .map_err(e)?
+            .cache_properties(CacheProperties::No)
+            .build()
+            .map_err(e)?;
+        Some(session_proxy.receive_signal("Closed").map_err(e)?)
+    } else {
+        None
+    };
     let token = p.token();
     let mut o = Options::new();
     o.insert("handle_token", Value::from(token.as_str()));
@@ -582,18 +1009,36 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, Str
         .map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
     // Only a shortcut the compositor bound to real keys can stop the agent.
     let bound = results.get("shortcuts").map(|v| parse_shortcuts(v)).unwrap_or_default();
-    let keys = monitor::bound_trigger(&bound).map_err(|err| monitor::bind_error(err, &app_id, &registered))?;
-    let proxy = zbus::blocking::proxy::Builder::<zbus::blocking::Proxy>::new(&p.conn)
-        .destination(DESTINATION)
-        .map_err(e)?
-        .path(OBJECT)
-        .map_err(e)?
-        .interface(GS)
-        .map_err(e)?
-        .cache_properties(CacheProperties::No)
-        .build()
-        .map_err(e)?;
+    let mut gate =
+        monitor::StopGate::new(&bound, confirm).map_err(|why| monitor::bind_error(why, &app_id, &registered))?;
+    let wait = gate.waits();
+    let keys = monitor::bound_trigger(&bound).unwrap_or_else(|_| "confirmed stop shortcut".into());
     let activated = proxy.receive_signal("Activated").map_err(e)?;
+    let (confirmed, on_confirm) = std::sync::mpsc::channel();
+    let senders: ShortcutSenders = Arc::new(Mutex::new(Some((tx, confirmed))));
+    if let Some(mut owner_changed) = owner_changed {
+        let senders = Arc::clone(&senders);
+        std::thread::Builder::new()
+            .name("freefall-shortcut-owner".into())
+            .spawn(move || {
+                // A new owner, an absent owner, or the end of the iterator
+                // all invalidate the old portal session.
+                owner_changed.next();
+                disconnect_shortcut(&senders);
+            })
+            .map_err(|err| format!("shortcut owner monitor: {err}"))?;
+    }
+    if let Some(mut session_closed) = session_closed {
+        let senders = Arc::clone(&senders);
+        std::thread::Builder::new()
+            .name("freefall-shortcut-session".into())
+            .spawn(move || {
+                session_closed.next();
+                disconnect_shortcut(&senders);
+            })
+            .map_err(|err| format!("shortcut session monitor: {err}"))?;
+    }
+    let active_senders = Arc::clone(&senders);
     std::thread::Builder::new()
         .name("freefall-stop-shortcut".into())
         .spawn(move || {
@@ -608,14 +1053,43 @@ pub fn start_shortcut_monitor(tx: Sender<monitor::Signal>) -> Result<String, Str
                 if handle != session {
                     continue;
                 }
-                if let Some(ev) = monitor::shortcut_activated(&id)
-                    && tx.send(ev).is_err()
-                {
-                    return;
+                let Some(ev) = monitor::shortcut_activated(&id) else {
+                    continue;
+                };
+                let Ok(senders) = active_senders.lock() else {
+                    break;
+                };
+                let Some((tx, confirmed)) = senders.as_ref() else {
+                    break;
+                };
+                if !gate.press() {
+                    let _ = confirmed.send(());
+                } else if tx.send(ev).is_err() {
+                    break;
                 }
             }
+            disconnect_shortcut(&active_senders);
         })
         .map_err(|err| format!("shortcut thread: {err}"))?;
+    if wait {
+        eprintln!("{}", monitor::confirm_prompt(&app_id));
+        on_wait();
+        match on_confirm.recv_timeout(Duration::from_secs(monitor::CONFIRM_SECONDS)) {
+            Ok(()) => eprintln!("stop shortcut confirmed"),
+            Err(RecvTimeoutError::Timeout) => {
+                if voice {
+                    disconnect_shortcut(&senders);
+                }
+                return Err(format!(
+                    "the stop shortcut was not pressed within {} s (the compositor reported no keys for it)",
+                    monitor::CONFIRM_SECONDS
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err("the portal stopped sending stop shortcut presses before the confirming press".into());
+            }
+        }
+    }
     Ok(keys)
 }
 
@@ -631,12 +1105,14 @@ mod tests {
     fn a_stream_keeps_its_pipewire_serial() {
         let props = HashMap::from([
             ("source_type", Value::from(portal::SOURCE_MONITOR)),
+            ("mapping_id", Value::from("DP-1")),
             ("pipewire-serial", Value::from(4242u64)),
         ]);
         let want = Stream {
             node: 99,
             source_type: Some(portal::SOURCE_MONITOR),
             serial: Some(4242),
+            mapping_id: Some("DP-1".into()),
             ..Default::default()
         };
         assert_eq!(streams(props), vec![want]);
@@ -651,5 +1127,92 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(streams(props), vec![want]);
+    }
+
+    #[test]
+    fn voice_token_store_rotates_only_under_exclusive_secure_directory_lock() {
+        let root = std::env::temp_dir().join(format!("freefall-voice-portal-token-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let path = root.join("freefall").join("voice-screencast-restore-token");
+
+        let store = VoiceTokenStore::open(&path).unwrap();
+        assert!(VoiceTokenStore::open(&path).is_none());
+        assert_eq!(store.consume(), None);
+        assert!(store.save("first"));
+        drop(store);
+
+        let store = VoiceTokenStore::open(&path).unwrap();
+        assert_eq!(store.consume().as_deref(), Some("first"));
+        assert!(!path.exists());
+        assert!(store.save("second"));
+        drop(store);
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(VoiceTokenStore::open(&path).is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = VoiceTokenStore::open(&path).unwrap();
+        assert_eq!(store.consume().as_deref(), Some("second"));
+        drop(store);
+        assert!(!path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saves_loads_replaces_and_clears_restore_token_safely() {
+        let root = std::env::temp_dir().join(format!("freefall-portal-token-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("freefall");
+        let path = dir.join("screencast-restore-token");
+
+        assert_eq!(load_restore_token(&path), None);
+        save_restore_token(&path, "token-one");
+        assert_eq!(load_restore_token(&path), Some("token-one".into()));
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Atomic replacement updates the token.
+        save_restore_token(&path, "token-two");
+        assert_eq!(load_restore_token(&path), Some("token-two".into()));
+
+        // Symlinks are refused when reading.
+        let link = dir.join("token-link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(load_restore_token(&link), None);
+
+        // Symlinked parent directories are refused for both save and load.
+        let real_target = root.join("real-target");
+        fs::create_dir_all(&real_target).unwrap();
+        fs::set_permissions(&real_target, fs::Permissions::from_mode(0o755)).unwrap();
+        let sym_parent = root.join("sym-freefall");
+        std::os::unix::fs::symlink(&real_target, &sym_parent).unwrap();
+        let sym_token = sym_parent.join("screencast-restore-token");
+        save_restore_token(&sym_token, "token-sym");
+        assert!(!real_target.join("screencast-restore-token").exists());
+        assert_eq!(fs::metadata(&real_target).unwrap().permissions().mode() & 0o777, 0o755);
+        fs::write(real_target.join("screencast-restore-token"), "token-sym").unwrap();
+        assert_eq!(load_restore_token(&sym_token), None);
+
+        // Clearing removes the file cleanly.
+        clear_restore_token(&path);
+        assert_eq!(load_restore_token(&path), None);
+
+        // Parsing portal response results accepts valid strings and rejects bad ones.
+        assert_eq!(parse_u32(&Value::U32(6)), Some(6));
+        assert_eq!(parse_u32(&Value::from("6")), None);
+        let mut results = HashMap::new();
+        results.insert(
+            "restore_token".to_string(),
+            OwnedValue::try_from(Value::from("abc-123")).unwrap(),
+        );
+        assert_eq!(parse_restore_token(&results), Some("abc-123".into()));
+        results.insert(
+            "restore_token".to_string(),
+            OwnedValue::try_from(Value::from("bad\ntoken")).unwrap(),
+        );
+        assert_eq!(parse_restore_token(&results), None);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

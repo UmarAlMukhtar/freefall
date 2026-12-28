@@ -1,6 +1,6 @@
 //! What a client may capture and read.
 //!
-//! Two capture scopes. Full screen is the default: the display the user picked.
+//! Capture scopes. Full screen is the default: the display the user picked.
 //! Private mode binds the session to one app instance (pid plus process start
 //! time) and fails closed: frames hold only that process's windows, a frame
 //! from anything else or after the process is gone stops capture for good, and
@@ -26,6 +26,11 @@ pub enum CaptureScope {
     FullScreen {
         display: u32,
     },
+    FullScreenTarget {
+        display: u32,
+        binding: TargetBinding,
+        name: String,
+    },
     Private {
         display: u32,
         binding: TargetBinding,
@@ -36,13 +41,15 @@ pub enum CaptureScope {
 impl CaptureScope {
     pub fn binding(&self) -> Option<TargetBinding> {
         match self {
-            CaptureScope::Private { binding, .. } => Some(*binding),
+            CaptureScope::Private { binding, .. } | CaptureScope::FullScreenTarget { binding, .. } => Some(*binding),
             CaptureScope::FullScreen { .. } => None,
         }
     }
     pub fn display(&self) -> u32 {
         match self {
-            CaptureScope::FullScreen { display } | CaptureScope::Private { display, .. } => *display,
+            CaptureScope::FullScreen { display }
+            | CaptureScope::Private { display, .. }
+            | CaptureScope::FullScreenTarget { display, .. } => *display,
         }
     }
 }
@@ -270,7 +277,7 @@ pub fn plan_capture(
     windows: &[WindowInfo],
 ) -> Result<CapturePlan, Refusal> {
     let binding = match scope {
-        CaptureScope::FullScreen { .. } => {
+        CaptureScope::FullScreen { .. } | CaptureScope::FullScreenTarget { .. } => {
             return Ok(CapturePlan {
                 region: display_bounds,
                 keep: None,
@@ -319,6 +326,7 @@ pub trait ProcessProbe {
 #[derive(Debug, Clone)]
 pub struct FrameGuard {
     binding: Option<TargetBinding>,
+    require_frame_owner: bool,
     tripped: Option<String>,
 }
 
@@ -326,6 +334,7 @@ impl FrameGuard {
     pub fn new(scope: &CaptureScope) -> Self {
         FrameGuard {
             binding: scope.binding(),
+            require_frame_owner: matches!(scope, CaptureScope::Private { .. }),
             tripped: None,
         }
     }
@@ -338,7 +347,7 @@ impl FrameGuard {
             return false;
         }
         let Some(binding) = self.binding else { return true };
-        let why = if owner != Some(binding) {
+        let why = if self.require_frame_owner && owner != Some(binding) {
             Some("frame not from the bound target")
         } else if probe.start_time(binding.pid) != Some(binding.start_time) {
             Some("target exited or its pid was reused")
@@ -547,7 +556,11 @@ pub fn types_into_secure(roots: &[AxNode], binding: TargetBinding, clicked: Opti
 /// None. Another app's name never leaves the client.
 pub fn frontmost_for_wire(frontmost: Option<TargetBinding>, scope: &CaptureScope) -> Option<String> {
     match scope {
-        CaptureScope::Private { binding, name, .. } if frontmost == Some(*binding) => Some(name.clone()),
+        CaptureScope::Private { binding, name, .. } | CaptureScope::FullScreenTarget { binding, name, .. }
+            if frontmost == Some(*binding) =>
+        {
+            Some(name.clone())
+        }
         _ => None,
     }
 }
@@ -599,6 +612,28 @@ mod tests {
                 hide_password_managers: false,
             }
         );
+    }
+
+    #[test]
+    fn shared_target_keeps_the_full_display_and_latches_on_pid_reuse() {
+        let scope = CaptureScope::FullScreenTarget {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        let bounds = [-200.0, 0.0, 1920.0, 1080.0];
+        let plan = plan_capture(&scope, bounds, &[]).unwrap();
+        assert_eq!(plan.region, bounds);
+        assert_eq!(plan.keep, None);
+        assert_eq!(plan.windows, None);
+        assert_eq!(scope.binding(), Some(APP));
+        assert_eq!(frontmost_for_wire(Some(APP), &scope).as_deref(), Some("FixtureApp"));
+        let mut guard = FrameGuard::new(&scope);
+        assert!(guard.allow(None, &Probe(Some(1000))));
+        assert!(!guard.allow(None, &Probe(Some(2000))));
+        assert!(!guard.allow(None, &Probe(Some(1000))));
+        let mut guard = FrameGuard::new(&scope);
+        assert!(!guard.allow(None, &Probe(None)));
     }
 
     #[test]

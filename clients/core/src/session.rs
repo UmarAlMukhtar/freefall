@@ -259,12 +259,23 @@ impl<T: Transport> Client<T> {
 
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
+        if matches!(self.cfg.scope, CaptureScope::FullScreenTarget { .. }) {
+            if self.cfg.mode != Mode::Background
+                || self.cfg.platform.as_deref() != Some("linux")
+                || self.cfg.owner_token.as_ref().is_none_or(|token| token.is_empty())
+            {
+                return Err("shared app requires Linux Background mode and a verified brain owner token".into());
+            }
+            if !self.guard.allow(None, self.b.probe.as_ref()) {
+                return Err("shared app target exited or its pid was reused".into());
+            }
+        }
         let mut modes = vec![Mode::DryRun];
         if self.cfg.mode != Mode::DryRun {
             modes.push(self.cfg.mode);
         }
         let target_app = match &self.cfg.scope {
-            CaptureScope::Private { name, .. } => Some(name.clone()),
+            CaptureScope::Private { name, .. } | CaptureScope::FullScreenTarget { name, .. } => Some(name.clone()),
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
@@ -342,13 +353,21 @@ impl<T: Transport> Client<T> {
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
+        if self.shared_user_stopped()? {
+            return Ok(());
+        }
         self.send(ev::INPUT_TEXT_APPEND, &json!({ "text": text }))
     }
 
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        if self.stopped || self.guard.tripped().is_some() {
+        if self.shared_user_stopped()? || self.stopped || self.guard.tripped().is_some() {
+            return Ok(false);
+        }
+        if !self.shared_target_alive() {
+            self.log
+                .push("capture stopped: shared app target exited or its pid was reused".into());
             return Ok(false);
         }
         // Live layout first (#748): bounds, windows and input must agree
@@ -373,6 +392,9 @@ impl<T: Transport> Client<T> {
         // was posted before this instant and none during the grab.
         let captured = self.now();
         let frame = self.b.capture.grab(display, &plan)?;
+        if self.shared_user_stopped()? {
+            return Ok(false);
+        }
         if !self.guard.allow(frame.owner, self.b.probe.as_ref()) {
             self.log
                 .push(format!("capture stopped: {}", self.guard.tripped().unwrap_or("guard")));
@@ -412,9 +434,33 @@ impl<T: Transport> Client<T> {
         Ok(true)
     }
 
+    fn shared_user_stopped(&mut self) -> Result<bool, String> {
+        if !matches!(self.cfg.scope, CaptureScope::FullScreenTarget { .. }) {
+            return Ok(false);
+        }
+        if !self.stopped {
+            self.poll_user()?;
+        }
+        Ok(self.stopped)
+    }
+
+    fn shared_target_alive(&mut self) -> bool {
+        !matches!(self.cfg.scope, CaptureScope::FullScreenTarget { .. })
+            || self.guard.allow(None, self.b.probe.as_ref())
+    }
+
     fn send_table(&mut self, target: TargetBinding, seq: u32, region: [f64; 4], size: [u32; 2]) -> Result<(), String> {
+        if !self.shared_target_alive() {
+            return Ok(());
+        }
         let tree = self.b.ax.tree(target, region, size)?;
+        if !self.shared_target_alive() {
+            return Ok(());
+        }
         let (elements, truncated) = privacy::element_table(&tree, target, size);
+        if self.shared_user_stopped()? {
+            return Ok(());
+        }
         if self.last_table.as_ref() == Some(&(elements.clone(), size))
             && let Some((table, _)) = self.tables.back()
         {
@@ -504,15 +550,29 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::AxQuery(q) => {
                 // Only the bound target's elements; without one, nothing (no other app is read).
-                let (elements, frame) = match (self.binding(), self.frames.back().map(|(_, m)| *m)) {
+                let binding = if self.shared_target_alive() {
+                    self.binding()
+                } else {
+                    None
+                };
+                let (elements, frame) = match (binding, self.frames.back().map(|(_, m)| *m)) {
                     (Some(target), Some(m)) => {
                         let tree = self.b.ax.tree(target, m.region, m.frame)?;
-                        (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
+                        if self.shared_target_alive() {
+                            (privacy::element_table(&tree, target, m.frame).0, Some(m.frame))
+                        } else {
+                            (Vec::new(), None)
+                        }
                     }
                     _ => (Vec::new(), None),
                 };
+                if self.shared_user_stopped()? {
+                    return Ok(());
+                }
                 let app = match &self.cfg.scope {
-                    CaptureScope::Private { name, .. } => Some(name.clone()),
+                    CaptureScope::Private { name, .. } | CaptureScope::FullScreenTarget { name, .. } => {
+                        Some(name.clone())
+                    }
                     CaptureScope::FullScreen { .. } => None,
                 };
                 self.send(
@@ -548,7 +608,12 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            let was_stopped = self.stopped;
             let result = self.execute(&c);
+            if !was_stopped && self.stopped {
+                // A Stop during execution already NACKed and drained the queue.
+                break;
+            }
             self.finished.push(result);
             self.queue.pop_front();
         }
@@ -597,6 +662,9 @@ impl<T: Transport> Client<T> {
         safety::check_mode(self.cfg.mode, c.mode, self.cfg.drive_consent, target.is_some())?;
         if line.is_element() {
             return self.run_element(c, &line);
+        }
+        if matches!(self.cfg.scope, CaptureScope::FullScreenTarget { .. }) {
+            return Err("shared app accepts only bound accessibility element commands".into());
         }
         if matches!(&line, Line::Release { key } if key == "all") {
             if self.cfg.mode == Mode::DryRun {
@@ -767,6 +835,9 @@ impl<T: Transport> Client<T> {
     }
 
     fn run_element(&mut self, c: &WireCommand, line: &Line) -> Result<Value, String> {
+        if !self.shared_target_alive() {
+            return Err("stale_target".into());
+        }
         let target = self.binding().ok_or("no_target_app")?;
         let r = c.element.as_ref().ok_or("bad_command: element line without a table")?;
         let n = match line {
@@ -780,8 +851,11 @@ impl<T: Transport> Client<T> {
         let el = table.iter().find(|e| e.n == Some(n)).cloned().ok_or("stale_target")?;
         // Re-read: the element must still be there with the same role, name and frame.
         let m = self.frames.back().map(|(_, m)| *m).ok_or("no_frame_mapping")?;
-        let tree = self.b.ax.tree(target, m.region, m.frame)?;
-        let (now, _) = privacy::element_table(&tree, target, m.frame);
+        let tree = self.b.ax.tree(target, m.region, m.frame);
+        if self.shared_user_stopped()? {
+            return Err("bad_command: stopped by the user".into());
+        }
+        let (now, _) = privacy::element_table(&tree?, target, m.frame);
         let same = |e: &AxElement| {
             e.role == el.role
                 && (
@@ -840,6 +914,12 @@ impl<T: Transport> Client<T> {
                 AxAction::Insert(_) => "insert",
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
+        }
+        if !self.shared_target_alive() {
+            return Err("stale_target".into());
+        }
+        if self.shared_user_stopped()? {
+            return Err("bad_command: stopped by the user".into());
         }
         // Focus moves to this element (or stays where it was if acting fails).
         self.clicked = None;
@@ -935,6 +1015,73 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_stop_during_element_refresh_does_not_act_or_duplicate_results() {
+        use crate::fakes;
+        use crate::privacy::AxNode;
+        use crate::safety::UserEventKind;
+        use crate::transport::mem_pair;
+
+        let target = TargetBinding {
+            pid: 42,
+            start_time: 1000,
+        };
+        let (backends, handles) = fakes::backends(Some(target));
+        handles.tree.borrow_mut().push(AxNode {
+            role: "button".into(),
+            title: Some("Test".into()),
+            enabled: true,
+            owner: Some(target),
+            rect: [10, 10, 40, 40],
+            ..Default::default()
+        });
+        let mut cfg = ClientConfig::new("freefall-linux/0.1");
+        cfg.mode = Mode::Background;
+        cfg.scope = CaptureScope::FullScreenTarget {
+            display: 1,
+            binding: target,
+            name: "Test".into(),
+        };
+        let (transport, _brain) = mem_pair();
+        let mut client = Client::new(cfg, transport, backends);
+        assert!(client.capture_once().unwrap());
+
+        // Ignore the poll before the command and stop at the poll after the AX read.
+        let mut polls = 0;
+        client.set_user_monitor(Box::new(move || {
+            polls += 1;
+            if polls == 2 {
+                [1.0, 1.2]
+                    .into_iter()
+                    .map(|t| UserEvent {
+                        kind: UserEventKind::KeyDown { escape: true },
+                        tag: 0,
+                        t,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }));
+        for id in ["first", "second"] {
+            client.queue.push_back(
+                serde_json::from_value(json!({
+                    "cmd_id": id,
+                    "line": "press #1",
+                    "frame_seq": 1,
+                    "element": {"table": "t1", "n": 1}
+                }))
+                .unwrap(),
+            );
+        }
+        client.run_queue().unwrap();
+
+        assert!(client.stopped());
+        assert!(handles.acted.borrow().is_empty());
+        assert_eq!(client.results.len(), 2);
+        assert!(client.results.iter().all(|r| !r.ok));
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {

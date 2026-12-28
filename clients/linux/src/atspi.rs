@@ -22,7 +22,7 @@ use freefall_client_core::privacy::{AxNode, ProcessProbe, SECURE_ROLE, TargetBin
 pub fn role(name: &str) -> (&'static str, bool) {
     match name {
         "password text" => ("field", true),
-        "push button" | "toggle button" | "button" => ("button", false),
+        "push button" | "toggle button" | "button" | "push button menu" | "menu button" => ("button", false),
         "text" | "entry" | "editbar" => ("field", false),
         "terminal" => ("terminal", false), // not a text field for the focus floor: Return runs a command
         "link" => ("link", false),
@@ -44,6 +44,8 @@ pub fn role(name: &str) -> (&'static str, bool) {
 /// ATSPI_ROLE_PASSWORD_TEXT in AtspiRole (the numeric role, checked as well
 /// as the name so a translated role name can not hide a password field).
 pub const ROLE_PASSWORD_TEXT: u32 = 40;
+/// ATSPI_ROLE_PUSH_BUTTON_MENU; a button showing a dropdown menu.
+pub const ROLE_PUSH_BUTTON_MENU: u32 = 129;
 
 /// AtspiRole values of a dialog, an alert and a file chooser: containers
 /// whose title and text are the context of the buttons in them (checked as
@@ -168,6 +170,10 @@ pub trait Source {
     /// Unix pid of the D-Bus connection that owns `bus`.
     fn pid(&mut self, bus: &str) -> Option<u32>;
     fn info(&mut self, obj: &ObjRef) -> Result<NodeInfo, String>;
+    /// Geometry relative to the application's containing window.
+    fn window_extents(&mut self, _obj: &ObjRef) -> Option<[i32; 4]> {
+        None
+    }
     fn children(&mut self, obj: &ObjRef) -> Result<Vec<ObjRef>, String>;
     /// Text interface contents, at most `max` characters.
     fn text(&mut self, obj: &ObjRef, max: i32) -> Option<String>;
@@ -178,6 +184,11 @@ pub trait Source {
     /// Action.DoAction on the first action named in `preferred`. An element
     /// with none of them is refused: action 0 could be anything.
     fn do_action(&mut self, obj: &ObjRef, preferred: &[&str]) -> Result<(), String>;
+    /// Read supported press actions without executing anything. Unknown or
+    /// inaccessible metadata is distinct from a verified absence of actions.
+    fn supports_press(&mut self, _obj: &ObjRef) -> Option<bool> {
+        None
+    }
     fn grab_focus(&mut self, obj: &ObjRef) -> Result<(), String>;
     /// EditableText.InsertText at the caret (the end when there is none).
     fn insert_text(&mut self, obj: &ObjRef, text: &str) -> Result<(), String>;
@@ -223,6 +234,14 @@ pub struct Listed {
     pub label: Option<String>,
     pub rect: [i64; 4],
     pub obj: ObjRef,
+    enabled: bool,
+    has_action: bool,
+}
+
+impl Listed {
+    fn same_control(&self, other: &Self) -> bool {
+        self.role == other.role && self.title == other.title && self.label == other.label && self.rect == other.rect
+    }
 }
 
 /// Screen extents to pixels of a frame that shows `region` at `frame` size.
@@ -253,6 +272,12 @@ pub fn target_apps(
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+struct WindowMapping {
+    capture: [f64; 4],
+    accessible_origin: [i32; 2],
+}
+
 struct Walk<'a> {
     src: &'a mut dyn Source,
     target: TargetBinding,
@@ -263,6 +288,9 @@ struct Walk<'a> {
     frame: [u32; 2],
     nodes: usize,
     listed: Vec<Listed>,
+    local_window: Option<(ObjRef, WindowMapping)>,
+    // Extra D-Bus queries are reserved for bounded exact wrapper duplicates.
+    duplicate_probes: usize,
 }
 
 impl Walk<'_> {
@@ -279,7 +307,7 @@ impl Walk<'_> {
         ok
     }
 
-    fn node(&mut self, obj: &ObjRef, depth: usize) -> Option<Accessible> {
+    fn node(&mut self, obj: &ObjRef, depth: usize, mut window: Option<WindowMapping>) -> Option<Accessible> {
         if depth > MAX_DEPTH || self.nodes >= MAX_NODES {
             return None;
         }
@@ -291,12 +319,26 @@ impl Walk<'_> {
             return None;
         }
         let secure = info.secure();
-        let rect = info
-            .extents
-            .map(|e| to_frame(e, self.region, self.frame))
-            .unwrap_or([0, 0, 0, 0]);
+        if role(&info.role_name).0 == "window" {
+            window = self
+                .local_window
+                .as_ref()
+                .and_then(|(root, rect)| (root == obj).then_some(*rect));
+        }
+        let rect = if let Some(window) = window
+            && missing_screen_origin(info.extents)
+        {
+            self.src
+                .window_extents(obj)
+                .and_then(|e| window_to_frame(e, window, self.region, self.frame))
+        } else {
+            info.extents.map(|e| to_frame(e, self.region, self.frame))
+        }
+        .unwrap_or([0, 0, 0, 0]);
         let role_name = if secure {
             "password text".to_string()
+        } else if info.role == ROLE_PUSH_BUTTON_MENU {
+            "push button menu".to_string()
         } else {
             info.role_name.clone()
         };
@@ -328,25 +370,69 @@ impl Walk<'_> {
                 label: None,
                 rect,
                 obj: obj.clone(),
+                enabled,
+                has_action: false,
             });
             return Some(a);
         }
+        let listed_index = self.listed.len();
         self.listed.push(Listed {
             role: norm.to_string(),
             title: some(&a.name),
             label: some(&a.description),
             rect,
             obj: obj.clone(),
+            enabled,
+            has_action: info.has("Action"),
         });
         for child in self.src.children(obj).unwrap_or_default() {
             if child.bus != obj.bus && !self.owned_by_target(&child.bus) {
                 continue;
             }
-            if let Some(c) = self.node(&child, depth + 1) {
+            if let Some(c) = self.node(&child, depth + 1, window) {
                 a.children.push(c);
             }
         }
+        // Some GTK menu buttons expose a decorative outer button and the
+        // real actionable button as a child with an identical name and frame.
+        // Leave the wrapper out of both the wire table and reverse lookup
+        // only when the matching descendant is uniquely proven actionable
+        // and the wrapper has no supported press. Do not guess on failure.
+        if self.inert_wrapper(listed_index) {
+            self.listed.remove(listed_index);
+            a.role_name = "group".to_string();
+        }
         Some(a)
+    }
+
+    fn inert_wrapper(&mut self, index: usize) -> bool {
+        const MAX_DUPLICATE_PROBES: usize = 16;
+        let parent = &self.listed[index];
+        if !matches!(parent.role.as_str(), "button" | "menuitem")
+            || parent.title.is_none() && parent.label.is_none()
+            || parent.rect[2] <= 1
+            || parent.rect[3] <= 1
+        {
+            return false;
+        }
+        let mut duplicates = self.listed[index + 1..]
+            .iter()
+            .filter(|child| parent.same_control(child));
+        let Some(child) = duplicates.next() else {
+            return false;
+        };
+        if duplicates.next().is_some() || !child.enabled || !child.has_action {
+            return false;
+        }
+        let calls = 1 + usize::from(parent.has_action);
+        if self.duplicate_probes + calls > MAX_DUPLICATE_PROBES {
+            return false;
+        }
+        self.duplicate_probes += calls;
+        if parent.has_action && self.src.supports_press(&parent.obj) != Some(false) {
+            return false;
+        }
+        self.src.supports_press(&child.obj) == Some(true)
     }
 }
 
@@ -359,7 +445,83 @@ pub fn read_tree(
     region: [f64; 4],
     frame: [u32; 2],
 ) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
+    read_tree_with_window(src, target, probe, region, frame, None)
+}
+
+/// A screen origin of (0, 0) can be legal. Require the enclosing window's
+/// independently established geometry before considering a local alternative.
+fn missing_screen_origin(extents: Option<[i32; 4]>) -> bool {
+    extents.is_none_or(|[x, y, _, _]| x == 0 && y == 0)
+}
+
+fn window_to_frame(
+    [x, y, w, h]: [i32; 4],
+    window: WindowMapping,
+    region: [f64; 4],
+    frame: [u32; 2],
+) -> Option<[i64; 4]> {
+    let [left, top] = window.accessible_origin.map(f64::from);
+    let [wx, wy, ww, wh] = window.capture;
+    let cx = f64::from(x) - left + f64::from(w) / 2.0;
+    let cy = f64::from(y) - top + f64::from(h) / 2.0;
+    if w <= 0 || h <= 0 || cx < 0.0 || cy < 0.0 || cx >= ww || cy >= wh {
+        return None;
+    }
+    let relative = [region[0] - wx + left, region[1] - wy + top, region[2], region[3]];
+    Some(to_frame([x, y, w, h], relative, frame))
+}
+
+fn local_window(src: &mut dyn Source, apps: &[ObjRef], window: [f64; 4]) -> Option<(ObjRef, WindowMapping)> {
+    let [app] = apps else { return None };
+    let mut candidate = None;
+    let children = src.children(app).ok()?;
+    if children.len() > MAX_NODES {
+        return None;
+    }
+    for child in children {
+        if child.bus != app.bus {
+            return None;
+        }
+        let info = src.info(&child).ok()?;
+        if role(&info.role_name).0 != "window" || !has_state(&info.states, state::SHOWING) {
+            continue;
+        }
+        if candidate.is_some() {
+            return None;
+        }
+        let [x, y, width, height] = src.window_extents(&child)?;
+        // GTK client-side decorations can shift the accessible window's
+        // local origin slightly above and to the left of (0, 0).
+        const MAX_DECORATION_OFFSET: i32 = 64;
+        if !(-MAX_DECORATION_OFFSET..=0).contains(&x)
+            || !(-MAX_DECORATION_OFFSET..=0).contains(&y)
+            || f64::from(width) != window[2]
+            || f64::from(height) != window[3]
+            || !missing_screen_origin(info.extents)
+        {
+            return None;
+        }
+        candidate = Some((
+            child,
+            WindowMapping {
+                capture: window,
+                accessible_origin: [x, y],
+            },
+        ));
+    }
+    candidate
+}
+
+pub fn read_tree_with_window(
+    src: &mut dyn Source,
+    target: TargetBinding,
+    probe: &dyn ProcessProbe,
+    region: [f64; 4],
+    frame: [u32; 2],
+    window: Option<[f64; 4]>,
+) -> Result<(Vec<AxNode>, Vec<Listed>), String> {
     let apps = target_apps(src, target, probe)?;
+    let local_window = window.and_then(|rect| local_window(src, &apps, rect));
     let buses = apps.iter().map(|a| (a.bus.clone(), true)).collect();
     let mut w = Walk {
         src,
@@ -370,10 +532,12 @@ pub fn read_tree(
         frame,
         nodes: 0,
         listed: Vec::new(),
+        local_window,
+        duplicate_probes: 0,
     };
     let mut roots = Vec::new();
     for app in &apps {
-        if let Some(a) = w.node(app, 0) {
+        if let Some(a) = w.node(app, 0, None) {
             roots.push(to_ax(&a, target));
         }
     }
@@ -389,9 +553,11 @@ pub fn find<'a>(
     label: Option<&String>,
     rect: [i64; 4],
 ) -> Option<&'a Listed> {
-    listed
+    let mut matches = listed
         .iter()
-        .find(|l| l.role == role && l.title.as_ref() == title && l.label.as_ref() == label && l.rect == rect)
+        .filter(|l| l.role == role && l.title.as_ref() == title && l.label.as_ref() == label && l.rect == rect);
+    let found = matches.next()?;
+    matches.next().is_none().then_some(found)
 }
 
 #[cfg(test)]
@@ -530,9 +696,12 @@ pub mod tests {
     pub struct FakeBus {
         pub pids: HashMap<String, u32>,
         pub nodes: HashMap<ObjRef, (NodeInfo, Vec<ObjRef>, Option<String>)>,
+        pub window_rects: HashMap<ObjRef, [i32; 4]>,
         pub text_reads: Vec<ObjRef>,
         pub info_reads: Vec<ObjRef>,
         pub acted: Vec<(String, ObjRef)>,
+        pub press_support: HashMap<ObjRef, bool>,
+        pub press_reads: Vec<ObjRef>,
     }
 
     pub fn obj(bus: &str, path: &str) -> ObjRef {
@@ -724,12 +893,19 @@ pub mod tests {
             self.info_reads.push(o.clone());
             self.nodes.get(o).map(|n| n.0.clone()).ok_or("gone".into())
         }
+        fn window_extents(&mut self, o: &ObjRef) -> Option<[i32; 4]> {
+            self.window_rects.get(o).copied()
+        }
         fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
             self.nodes.get(o).map(|n| n.1.clone()).ok_or("gone".into())
         }
         fn text(&mut self, o: &ObjRef, _max: i32) -> Option<String> {
             self.text_reads.push(o.clone());
             self.nodes.get(o).and_then(|n| n.2.clone())
+        }
+        fn supports_press(&mut self, o: &ObjRef) -> Option<bool> {
+            self.press_reads.push(o.clone());
+            self.press_support.get(o).copied()
         }
         fn do_action(&mut self, o: &ObjRef, _preferred: &[&str]) -> Result<(), String> {
             self.acted.push(("press".into(), o.clone()));
@@ -749,6 +925,117 @@ pub mod tests {
     impl ProcessProbe for Alive {
         fn start_time(&self, pid: u32) -> Option<u64> {
             self.0.get(&pid).copied()
+        }
+    }
+
+    #[test]
+    fn missing_screen_positions_use_only_geometry_of_the_matching_window() {
+        let mut bus = FakeBus::fixture();
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7), (20, 9)]));
+        let window = obj(":1.5", "/w");
+        let button = obj(":1.5", "/go");
+        bus.nodes.get_mut(&window).unwrap().0.extents = Some([0, 0, 400, 300]);
+        bus.nodes.get_mut(&button).unwrap().0.extents = Some([0, 0, 64, 44]);
+        bus.window_rects.insert(window.clone(), [-5, -5, 400, 300]);
+        bus.window_rects.insert(button.clone(), [87, 209, 64, 44]);
+        let region = [92.0, 92.0, 416.0, 316.0];
+        for (width, expected) in [(400.0, [200, 444, 128, 88]), (401.0, [-184, -184, 128, 88])] {
+            let (_, listed) = read_tree_with_window(
+                &mut bus,
+                target,
+                &probe,
+                region,
+                [832, 632],
+                Some([100.0, 100.0, width, 300.0]),
+            )
+            .unwrap();
+            assert_eq!(listed.iter().find(|node| node.obj == button).unwrap().rect, expected);
+        }
+        bus.window_rects.insert(window.clone(), [i32::MIN, -5, 400, 300]);
+        let (_, listed) = read_tree_with_window(
+            &mut bus,
+            target,
+            &probe,
+            region,
+            [832, 632],
+            Some([100.0, 100.0, 400.0, 300.0]),
+        )
+        .unwrap();
+        assert_eq!(
+            listed.iter().find(|node| node.obj == button).unwrap().rect,
+            [-184, -184, 128, 88]
+        );
+        bus.window_rects.insert(window, [-5, -5, 400, 300]);
+        let root = obj(":1.5", "/org/a11y/atspi/accessible/root");
+        let other = obj(":1.5", "/another");
+        bus.add(other.clone(), "frame", 23, "Another", [0, 0, 400, 300], vec![], None);
+        bus.nodes.get_mut(&root).unwrap().1.push(other);
+        let (_, listed) = read_tree_with_window(
+            &mut bus,
+            target,
+            &probe,
+            region,
+            [832, 632],
+            Some([100.0, 100.0, 400.0, 300.0]),
+        )
+        .unwrap();
+        assert_eq!(
+            listed.iter().find(|node| node.obj == button).unwrap().rect,
+            [-184, -184, 128, 88]
+        );
+    }
+
+    #[test]
+    fn duplicate_menu_button_wrapper_yields_only_the_proven_actionable_child() {
+        let target = TargetBinding { pid: 10, start_time: 7 };
+        let probe = Alive(HashMap::from([(10, 7), (20, 9)]));
+        let parent = obj(":1.5", "/go");
+        let child = obj(":1.5", "/go/button");
+        let rect = [110, 170, 80, 30];
+        let frame_rect = [20, 140, 160, 60];
+        for (parent_support, child_support, child_enabled, expected) in [
+            (Some(false), Some(true), true, true),
+            (Some(true), Some(true), true, false),
+            (None, Some(true), true, false),
+            (Some(false), None, true, false),
+            (Some(false), Some(false), true, false),
+            (Some(false), Some(true), false, false),
+        ] {
+            let mut bus = FakeBus::fixture();
+            bus.add(child.clone(), "toggle button", 62, "Go", rect, vec![], None);
+            let parent_entry = bus.nodes.get_mut(&parent).unwrap();
+            parent_entry.0.role_name = "translated menu button".into();
+            parent_entry.0.role = ROLE_PUSH_BUTTON_MENU;
+            parent_entry.0.interfaces.push("org.a11y.atspi.Action".into());
+            parent_entry.1.push(child.clone());
+            let info = &mut bus.nodes.get_mut(&child).unwrap().0;
+            info.interfaces.push("org.a11y.atspi.Action".into());
+            if !child_enabled {
+                info.states = vec![1 << state::SHOWING, 0];
+            }
+            if let Some(support) = parent_support {
+                bus.press_support.insert(parent.clone(), support);
+            }
+            if let Some(support) = child_support {
+                bus.press_support.insert(child.clone(), support);
+            }
+            let (roots, listed) =
+                read_tree(&mut bus, target, &probe, [100.0, 100.0, 400.0, 300.0], [800, 600]).unwrap();
+            let (table, _) = element_table(&roots, target, [800, 600]);
+            let buttons: Vec<_> = table
+                .iter()
+                .filter(|row| row.role == "button" && row.title.as_deref() == Some("Go"))
+                .collect();
+            assert_eq!(buttons.len(), if expected { 1 } else { 2 });
+            let found = find(&listed, "button", Some(&"Go".to_string()), None, frame_rect);
+            assert_eq!(found.map(|row| &row.obj), expected.then_some(&child));
+            assert!(
+                bus.press_reads
+                    .iter()
+                    .all(|object| object == &parent || object == &child)
+            );
+            assert!(bus.acted.is_empty(), "discovery must not click");
         }
     }
 

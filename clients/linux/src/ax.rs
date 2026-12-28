@@ -14,7 +14,10 @@ pub struct AtspiAx<S: Source> {
     /// Objects behind the last tree read (the session re-reads right before acting).
     listed: Vec<Listed>,
     last_target: Option<TargetBinding>,
+    window: Option<WindowGeometry>,
 }
+
+type WindowGeometry = Box<dyn Fn(TargetBinding, [f64; 4]) -> Option<[f64; 4]>>;
 
 impl<S: Source> AtspiAx<S> {
     pub fn new(src: S, probe: Box<dyn ProcessProbe>) -> Self {
@@ -23,13 +26,28 @@ impl<S: Source> AtspiAx<S> {
             probe,
             listed: Vec::new(),
             last_target: None,
+            window: None,
         }
+    }
+    pub fn with_window(mut self, geometry: WindowGeometry) -> Self {
+        self.window = Some(geometry);
+        self
     }
 }
 
 impl<S: Source> Accessibility for AtspiAx<S> {
     fn tree(&mut self, target: TargetBinding, region: [f64; 4], frame: [u32; 2]) -> Result<Vec<AxNode>, String> {
-        let (roots, listed) = atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame)?;
+        let (roots, listed) = match &self.window {
+            Some(window) => atspi::read_tree_with_window(
+                &mut self.src,
+                target,
+                self.probe.as_ref(),
+                region,
+                frame,
+                window(target, region),
+            ),
+            None => atspi::read_tree(&mut self.src, target, self.probe.as_ref(), region, frame),
+        }?;
         self.listed = listed;
         self.last_target = Some(target);
         Ok(roots)

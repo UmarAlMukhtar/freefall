@@ -120,6 +120,7 @@ def _key_vendor(spec: str) -> str | None:
         "heuristic",
         "none",
         "fake",
+        "desk-local",
         "off",  # push to talk turned off (audio/stt.py OffSTT)
         "nemotron",
         "ollama",

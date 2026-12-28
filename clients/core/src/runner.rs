@@ -212,7 +212,45 @@ pub fn run_with_output(
     client_name: &str,
     a: &Args,
     backends: Backends,
+    hooks: RunHooks,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    run_scoped_with_output(client_name, a, backends, hooks, None, output)
+}
+
+/// Linux full-monitor capture with accessibility bound to one live process.
+pub fn run_shared_with_output(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
+    hooks: RunHooks,
+    name: &str,
+    output: impl FnMut(String),
+) -> Result<(), String> {
+    if a.fake
+        || a.private.is_some()
+        || a.mode != Mode::Background
+        || ClientConfig::new(client_name).platform.as_deref() != Some("linux")
+        || hooks.target == FAKE_TARGET
+        || hooks.target.pid == 0
+        || hooks.target.start_time == 0
+        || name.trim().is_empty()
+        || hooks.consent.is_none()
+    {
+        return Err("shared app requires real Linux Background mode, a live target and consent".into());
+    }
+    if backends.probe.start_time(hooks.target.pid) != Some(hooks.target.start_time) {
+        return Err("shared app target exited or its pid was reused".into());
+    }
+    run_scoped_with_output(client_name, a, backends, hooks, Some(name), output)
+}
+
+fn run_scoped_with_output(
+    client_name: &str,
+    a: &Args,
+    backends: Backends,
     mut hooks: RunHooks,
+    shared_name: Option<&str>,
     mut output: impl FnMut(String),
 ) -> Result<(), String> {
     // Don't submit a task the client would abandon at once.
@@ -226,7 +264,16 @@ pub fn run_with_output(
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
     cfg.hide_password_managers = !a.show_password_managers;
-    if let Some(name) = &a.private {
+    if let Some(name) = shared_name {
+        if cfg.owner_token.as_ref().is_none_or(|token| token.is_empty()) {
+            return Err("shared app requires a verified brain owner token".into());
+        }
+        cfg.scope = CaptureScope::FullScreenTarget {
+            display: 1,
+            binding: hooks.target,
+            name: name.to_string(),
+        };
+    } else if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
             match backends.capture.displays().as_slice() {
@@ -281,7 +328,9 @@ pub fn run_with_output(
     }
     c.send_text(text)?;
     let start = Instant::now();
-    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), || start.elapsed());
+    let outcome = wait_for_task(&mut c, Duration::from_secs(a.seconds), shared_name.is_some(), || {
+        start.elapsed()
+    });
     // Exit: let go of anything the agent still holds (the Drop does it too,
     // for error paths; this one reports what was released).
     let released = c.release_input();
@@ -340,11 +389,17 @@ pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<Str
 fn wait_for_task<T: Transport>(
     c: &mut Client<T>,
     budget: Duration,
+    refresh_after_action: bool,
     mut elapsed: impl FnMut() -> Duration,
 ) -> Result<(), String> {
+    // Leave the compositor time to present a new frame after AT-SPI returns.
+    // The regular cadence stays as a backstop for delayed repaints.
+    const REPAINT_GRACE: Duration = Duration::from_millis(150);
     let mut last_frame = Duration::ZERO;
+    let mut action_refresh: Option<Duration> = None;
     loop {
-        let remaining = budget.saturating_sub(elapsed());
+        let before = elapsed();
+        let remaining = budget.saturating_sub(before);
         if remaining.is_zero() {
             break;
         }
@@ -352,7 +407,12 @@ fn wait_for_task<T: Transport>(
         if c.stopped() {
             return Ok(());
         }
-        let event = c.pump(remaining.min(Duration::from_millis(100)))?;
+        let start_results = c.results.len();
+        let mut poll = remaining.min(Duration::from_millis(100));
+        if let Some(when) = action_refresh {
+            poll = poll.min(when.saturating_sub(before));
+        }
+        let event = c.pump(poll)?;
         if c.stopped() {
             return Ok(()); // Esc twice while a batch ran
         }
@@ -373,9 +433,33 @@ fn wait_for_task<T: Transport>(
         if now >= budget {
             break;
         }
-        if now.saturating_sub(last_frame) >= Duration::from_secs(1) {
+        if refresh_after_action
+            && c.results[start_results..].iter().any(|result| {
+                result.ok
+                    && matches!(
+                        result
+                            .observed
+                            .as_ref()
+                            .and_then(|v| v.get("via"))
+                            .and_then(serde_json::Value::as_str),
+                        Some("ax-press" | "ax-focus" | "ax-insert")
+                    )
+            })
+        {
+            action_refresh = Some(now.saturating_add(REPAINT_GRACE));
+        }
+        let regular = now.saturating_sub(last_frame) >= Duration::from_secs(1);
+        let after_action = action_refresh.is_some_and(|when| now >= when);
+        if regular || after_action {
+            // The verified shared-app capture still owns all scope, consent
+            // and physical Stop checks. This path uses the same guarded grab.
             c.capture_once()?;
-            last_frame = elapsed();
+            if regular {
+                last_frame = elapsed();
+            }
+            if after_action {
+                action_refresh = None;
+            }
         }
     }
     Err(TASK_TIMEOUT.into())
@@ -719,7 +803,7 @@ mod tests {
             // loop waits out the whole budget and says "timed out".
             let budget = Duration::from_secs(30);
             let mut clock = [0, 0, 0, 0].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, false, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, Err(message.to_string()), "{client} {code}");
         }
     }
@@ -755,7 +839,7 @@ mod tests {
             // The first read reaches the one-second refresh boundary.
             let budget = Duration::from_secs(seconds);
             let mut clock = [0, 1, 1, 1].into_iter().map(Duration::from_secs);
-            let outcome = wait_for_task(&mut c, budget, || clock.next().unwrap_or(budget));
+            let outcome = wait_for_task(&mut c, budget, false, || clock.next().unwrap_or(budget));
             assert_eq!(outcome, expected);
             assert_eq!(*h.grabs.borrow(), frames);
             assert_eq!(h.ax_reads.borrow().len(), frames as usize);
@@ -764,6 +848,104 @@ mod tests {
         check(&["stopped"], 2, Err("task stopped".into()), 1);
         check(&["active"], 1, Err(TASK_TIMEOUT.into()), 1);
         check(&["active", "done"], 2, Ok(()), 2);
+    }
+
+    #[test]
+    fn shared_app_refreshes_early_only_after_a_successful_native_action() {
+        use crate::privacy::AxNode;
+        use crate::protocol::{encode, ev};
+        use crate::transport::{Incoming, mem_pair};
+        use serde_json::{Value, json};
+
+        for (line, enabled, terminal, expected_early) in [
+            ("press #1", true, "active", true),
+            ("press #2", true, "active", false),
+            ("note observing", true, "active", false),
+            ("press #1", false, "active", false),
+            ("press #1", true, "done", false),
+            ("press #1", true, "stopped", false),
+        ] {
+            let (transport, mut brain) = mem_pair();
+            let (backends, handles) = fakes::backends(Some(FAKE_TARGET));
+            handles.tree.borrow_mut().push(AxNode {
+                role: "button".into(),
+                title: Some("Test".into()),
+                enabled: true,
+                owner: Some(FAKE_TARGET),
+                rect: [10, 10, 40, 40],
+                ..Default::default()
+            });
+            let mut cfg = ClientConfig::new("freefall-linux/0.1");
+            cfg.mode = Mode::Background;
+            cfg.platform = Some("linux".into());
+            cfg.scope = CaptureScope::FullScreenTarget {
+                display: 1,
+                binding: FAKE_TARGET,
+                name: "Test".into(),
+            };
+            let token = "k".repeat(64);
+            cfg.owner_token = Some(token.clone());
+            let brain_side = std::thread::spawn(move || {
+                let Ok(Some(Incoming::Text(create))) = brain.recv(Duration::from_secs(5)) else {
+                    panic!("no session.create");
+                };
+                let create: Value = serde_json::from_str(&create).unwrap();
+                let nonce = create["data"]["owner_nonce"].as_str().unwrap();
+                let proof = owner::proof(&token, owner::Role::Brain, nonce);
+                let created = json!({"session": "s_1", "brain": "test", "owner_proof": proof});
+                brain
+                    .send_text(encode(ev::SESSION_CREATED, Some("s_1"), 0.0, 1, &created))
+                    .unwrap();
+                brain
+            });
+            let mut c = Client::new(cfg, transport, backends);
+            c.start(Duration::from_secs(5)).unwrap();
+            let mut brain = brain_side.join().unwrap();
+            let mut send = |event, seq, data: Value| {
+                brain.send_text(encode(event, Some("s_1"), 0.0, seq, &data)).unwrap();
+            };
+            assert!(c.capture_once().unwrap());
+            let n = if line == "press #2" { 2 } else { 1 };
+            send(
+                ev::COMMANDS,
+                2,
+                json!({"cmds": [{
+                    "cmd_id": "test", "line": line, "mode": "background",
+                    "frame_seq": 1, "element": {"table": "t1", "n": n}
+                }]}),
+            );
+            send(
+                ev::TASK_UPDATED,
+                3,
+                json!({"task_id": 1, "state": terminal, "title": "test"}),
+            );
+            send(
+                ev::TASK_UPDATED,
+                4,
+                json!({"task_id": 1, "state": "active", "title": "test"}),
+            );
+            send(
+                ev::TASK_UPDATED,
+                5,
+                json!({"task_id": 1, "state": "done", "title": "test"}),
+            );
+            let budget = Duration::from_secs(2);
+            let mut clock = [0, 0, 150, 150, 1_000, 1_000, 1_000, 1_001]
+                .into_iter()
+                .map(Duration::from_millis);
+            let outcome = wait_for_task(&mut c, budget, enabled, || clock.next().unwrap_or(budget));
+            let regular = u32::from(terminal == "active");
+            let grabs = 1 + regular + u32::from(expected_early);
+            assert_eq!(*handles.grabs.borrow(), grabs, "{line}, {terminal}, {enabled}");
+            assert_eq!(handles.acted.borrow().len(), usize::from(line == "press #1"));
+            assert_eq!(c.results.len(), 1);
+            assert_eq!(c.results[0].ok, line != "press #2");
+            if terminal == "stopped" {
+                assert_eq!(outcome, Err("task stopped".into()));
+            } else {
+                assert_eq!(outcome, Ok(()));
+            }
+        }
     }
 
     #[test]

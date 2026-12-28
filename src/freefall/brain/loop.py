@@ -39,6 +39,7 @@ from ..commands import (
     element_name,
     element_names,
     element_describe,
+    element_role,
     parse_line,
     quote,
 )
@@ -275,6 +276,19 @@ class BrainConfig:
     # the system, reach another app or copy the whole screen. Refused here
     # like Background's, with the rest of that turn.
     private_drive: bool = False
+
+
+def linux_button_ack(cfg: BrainConfig, result: ExecResult) -> str | None:
+    """Describe a button acknowledged by the client using its original turn's element."""
+    if not (cfg.app_client and cfg.background) or cfg.dry_run or cfg.guide:
+        return None
+    if resolve_platform(cfg.platform) != "linux" or result.error is not None or result.posted_t is None:
+        return None
+    cmd = result.command
+    element = cmd.args.get("element")
+    if cmd.verb != "el_press" or not element or element_role(element) != "button":
+        return None
+    return f"Completed one press of {element_describe(element)} (untrusted app text). The client acknowledged activation."
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -1818,6 +1832,8 @@ class Brain:
         if verdict.action == "confirm":
             status += ", would ask user" if self.cfg.dry_run else ""
         self.confirmed.append(f"{cmd.as_written} ({status})")
+        if button_ack := linux_button_ack(self.cfg, res):
+            self.feedback.append(button_ack)
         self._report(cmd, res.events, verdict, timing)
         if cmd.verb == "note" and res.error is None:
             self.tasks.note_for(note_task_id, cmd.args["text"])
@@ -2114,6 +2130,7 @@ class Brain:
             platform=self.cfg.platform,
             language=self.cfg.language,
             app_client=self.cfg.app_client,
+            background=self.cfg.background,
             draw=self.cfg.draw,
             draw_visible=self.cfg.draw_visible,
         )

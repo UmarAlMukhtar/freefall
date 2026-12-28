@@ -42,6 +42,7 @@ headless binaries refuse it).
 freefall-linux [--brain URL] [--text TEXT] [--mode dry-run|background|guide] [--private NAME|pid:N]
                [--max-width N]
 freefall-linux stop     stop the running client (see "Stop on any desktop")
+freefall-linux --check
 ```
 
 Screenshots are scaled down by a whole factor to at most 1920 px wide.
@@ -51,6 +52,12 @@ screenshot on a small GPU or the CPU; `--max-width 1280` sends 960 px on a
 1920-wide screen and answers much sooner (public #1225). The brain gives a
 model server on this computer up to 300 s per read, and a timeout with one
 names this flag.
+
+`--check` prints what this session offers (screen capture, app window
+capture, a stop shortcut, the AT-SPI bus, drive input) and which modes run,
+with the reason for each one that does not. It only asks: no picker, no
+stream, no shortcut binding. On Wayland it also checks that the portal
+accepts the app id (`ai.freefall.app`, or `FREEFALL_APP_ID`).
 
 | Part | X11 | Wayland |
 |---|---|---|
@@ -94,6 +101,8 @@ spoken stop word does not apply to it.
 Background mode needs at least one working stop (Esc twice, a bound stop
 shortcut, or the stop file): without any, only dry-run and guide run, and
 the refusal names each reason.
+
+The client registers with the portal as `ai.freefall.app` (xdg-desktop-portal 1.19+ wants an app id for GlobalShortcuts), so an `ai.freefall.app.desktop` file must be installed. `FREEFALL_APP_ID` names another installed one. Hyprland can use the portable stop command described above. Omarchy sets `NO_AT_BRIDGE=1` for the session. Start a GTK 3 target app with `NO_AT_BRIDGE=0` if it shows no accessibility tree.
 Portal calls time out (10 s for a call, 120 s for a dialog answer).
 The screen-share dialog is remembered (public #2608): Freefall asks the
 portal to keep the choice until revoked (`persist_mode` 2, on SelectSources
@@ -139,10 +148,47 @@ What has run where:
   `make check-linux` type-checks and clippy-checks all Linux code except the
   `pipewire` module.
 - Real Linux (Ubuntu 24.04, Xvfb, throwaway machine): `scripts/e2e.sh`
-  passes, and `pw.rs` type-checks against libpipewire. The Wayland portals
-  at runtime have not run; the AppImage script has run there (see the PR).
-- Wayland Private mode: the portal does not say which process owns the
-  window the user picked, so the binding is the user's pick in the dialog.
+  passes, and `pw.rs` type-checks against libpipewire. The AppImage script
+  has run there (see the PR).
+- Real Wayland (Hyprland 0.56.2, PipeWire 1.6.8, Arch/Omarchy): full-screen
+  and window capture through the ScreenCast portal and PipeWire against a
+  loopback stub. Background mode in Private mode on a GTK 3 test window with
+  a real model: AT-SPI typing and a button press, and the stop shortcut ending
+  the run. Other portal backends (GNOME, KDE, wlroots) and the RemoteDesktop
+  portal still need live runs.
+- Wayland full-screen persistence: full-screen non-drive sessions request
+  `persist_mode = 2` and save the portal's `restore_token` at
+  `$XDG_STATE_HOME/freefall/screencast-restore-token` (or
+  `$HOME/.local/state/freefall/screencast-restore-token`, mode `0600`) so later
+  runs skip the picker until revoked. Delete that file or set
+  `FREEFALL_NO_RESTORE_TOKEN=1` to pick again. Private and Drive modes never
+  use or save a restore token.
+- Wayland Private mode: requires the portal to report a window `source_type`
+  (ScreenCast v3+); streams with a monitor or omitted `source_type` are refused.
+  The portal still does not say which process owns the picked window, so the
+  binding is the user's pick in the dialog.
+
+`Freefall.AppImage prompt` opens a GTK 4 window (system Python with
+PyGObject: `pacman -S gtk4 python-gobject`, or on Fedora
+`dnf install gtk4 python3-gobject pipewire-utils`). The menu entry runs it. It starts
+its own loopback brain with `chatgpt:gpt-6-luna` (Codex refuses its newest
+models inside Freefall), asks dry-run full-screen questions, and stops the
+brain when the window closes. A Hyprland bind can run the same command.
+Select **Allow actions in one app** and name the target to opt in to
+Background mode. Before the first screenshot is sent, the GTK prompt
+asks for approval of the hosted services reported by the brain. It asks
+again if a new service is involved. On Wayland, choose that app's window in the
+portal picker. On Hyprland, press Super+Shift+F11 once during the shortcut
+confirmation countdown that follows sharing. Press it again to stop.
+
+**Dictate** records with the host's `pw-record` and transcribes in English
+with the local Whisper Small model. On the Fedora installation, install the
+model once with `freefall speech-model install whisper:small`. Click Finish
+dictation after speaking, then review the editable transcript before Ask.
+
+The local Fedora wrapper (`freefall-fedora`, installed as `freefall`) opens the
+same prompt and disables portal token reuse by default, so you can pick a
+screen each time you ask. Its `freefall demo` command opens the offline demo.
 
 The AppImage script remaps build paths in the binary (`--remap-path-prefix`),
 drops pip's `direct_url.json`, and fails if the home or repo path appears in

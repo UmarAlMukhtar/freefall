@@ -1,0 +1,19 @@
+Optional English speaker embedding model (CAM++)
+
+Filename: 3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
+Installed path: ~/.local/opt/freefall/wake/model/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
+Source: https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx
+Size: 29,596,979 bytes
+SHA-256: 98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5
+Metadata: https://api.github.com/repos/k2-fsa/sherpa-onnx/releases/tags/speaker-recongition-models
+HTTPS download and digest verified on 2026-12-23.
+
+Both the 3D-Speaker and sherpa-onnx projects publish Apache-2.0 repository
+licenses. The release asset has no separate license identified in GitHub
+metadata.
+https://github.com/modelscope/3D-Speaker/blob/main/LICENSE
+https://github.com/k2-fsa/sherpa-onnx/blob/master/LICENSE
+
+Stage the verified model manually at the installed path. Freefall does not
+download the model during normal launch or enroll anyone automatically.
+Type "enroll my voice" in the Freefall bar when you choose to enroll.

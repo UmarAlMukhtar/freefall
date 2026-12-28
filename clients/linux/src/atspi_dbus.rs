@@ -23,6 +23,7 @@ const EDITABLE: &str = "org.a11y.atspi.EditableText";
 const ACTION: &str = "org.a11y.atspi.Action";
 /// ATSPI_COORD_TYPE_SCREEN.
 const COORD_SCREEN: u32 = 0;
+const COORD_WINDOW: u32 = 1;
 /// A busy application must not stall the client.
 const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -35,6 +36,43 @@ pub struct DbusSource {
 }
 
 impl DbusSource {
+    /// Whether the session bus has the accessibility bus launcher, running or
+    /// startable. Neither starts it nor turns accessibility on.
+    pub fn bus_available() -> Result<(), String> {
+        const NAME: &str = "org.a11y.Bus";
+        let session = Connection::session().map_err(e)?;
+        const DBUS: &str = "org.freedesktop.DBus";
+        let running: bool = session
+            .call_method(
+                Some(DBUS),
+                "/org/freedesktop/DBus",
+                Some(DBUS),
+                "NameHasOwner",
+                &(NAME,),
+            )
+            .map_err(e)?
+            .body()
+            .deserialize()
+            .map_err(e)?;
+        let startable: Vec<String> = session
+            .call_method(
+                Some(DBUS),
+                "/org/freedesktop/DBus",
+                Some(DBUS),
+                "ListActivatableNames",
+                &(),
+            )
+            .map_err(e)?
+            .body()
+            .deserialize()
+            .map_err(e)?;
+        if running || startable.iter().any(|n| n == NAME) {
+            Ok(())
+        } else {
+            Err("no AT-SPI bus (install at-spi2-core)".into())
+        }
+    }
+
     /// Connect to the accessibility bus (its address comes from the session
     /// bus), turning toolkit accessibility on for apps that wait for it.
     /// Called only for Private mode (an element table of the bound target);
@@ -93,6 +131,15 @@ impl DbusSource {
     }
 
     /// Application names for `--private`, with each application's pid.
+    fn action_index(&self, o: &ObjRef, preferred: &[&str]) -> Result<Option<i32>, String> {
+        let actions: Vec<(String, String, String)> = self.call(&o.bus, &o.path, ACTION, "GetActions", &())?;
+        // GetActions gives localized names, GetName gives untranslated ones.
+        let localized: Vec<String> = actions.iter().map(|a| a.0.clone()).collect();
+        let untranslated = |i: i32| -> Option<String> { self.call(&o.bus, &o.path, ACTION, "GetName", &(i,)).ok() };
+        // An unknown action must never be pressed based on its index alone.
+        Ok(press_action_index(actions.len(), &localized, untranslated, preferred))
+    }
+
     pub fn app_names(&mut self) -> Vec<(u32, String)> {
         let mut out = Vec::new();
         for app in self.apps().unwrap_or_default() {
@@ -151,6 +198,12 @@ impl Source for DbusSource {
         })
     }
 
+    fn window_extents(&mut self, o: &ObjRef) -> Option<[i32; 4]> {
+        self.call::<_, (i32, i32, i32, i32)>(&o.bus, &o.path, COMPONENT, "GetExtents", &(COORD_WINDOW,))
+            .ok()
+            .map(|(x, y, w, h)| [x, y, w, h])
+    }
+
     fn children(&mut self, o: &ObjRef) -> Result<Vec<ObjRef>, String> {
         let kids: Vec<(String, OwnedObjectPath)> = self.call(&o.bus, &o.path, ACCESSIBLE, "GetChildren", &())?;
         Ok(kids
@@ -166,18 +219,15 @@ impl Source for DbusSource {
         self.call(&o.bus, &o.path, TEXT, "GetText", &(0i32, max)).ok()
     }
 
+    fn supports_press(&mut self, o: &ObjRef) -> Option<bool> {
+        self.action_index(o, &crate::atspi::PRESS_ACTIONS)
+            .ok()
+            .map(|index| index.is_some())
+    }
+
     fn do_action(&mut self, o: &ObjRef, preferred: &[&str]) -> Result<(), String> {
-        let actions: Vec<(String, String, String)> = self.call(&o.bus, &o.path, ACTION, "GetActions", &())?;
-        if actions.is_empty() {
-            return Err("bad_command: the element has no action".into());
-        }
-        // GetActions lists the names in the desktop's language; GetName(i)
-        // is the untranslated one that `preferred` holds (#1142).
-        let localized: Vec<String> = actions.iter().map(|a| a.0.clone()).collect();
-        let untranslated = |i: i32| -> Option<String> { self.call(&o.bus, &o.path, ACTION, "GetName", &(i,)).ok() };
-        // Only a known press-like action: the first action of an unknown
-        // element could do anything (delete, expand, open a menu).
-        let index = press_action_index(actions.len(), &localized, untranslated, preferred)
+        let index = self
+            .action_index(o, preferred)?
             .ok_or("bad_command: the element has no press action (click, press, activate, toggle, jump or open)")?;
         let ok: bool = self.call(&o.bus, &o.path, ACTION, "DoAction", &(index,))?;
         if ok {

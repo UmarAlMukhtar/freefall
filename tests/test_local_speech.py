@@ -9,6 +9,7 @@ import re
 import subprocess
 import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -19,6 +20,35 @@ from freefall.cli import main
 from freefall.config import Config
 
 SPEC = "whisper:small"
+
+
+def test_whisper_small_english_hint_is_scoped_to_one_utterance():
+    class Samples:
+        def astype(self, _dtype):
+            return self
+
+        def __truediv__(self, _divisor):
+            return self
+
+        def __len__(self):
+            return 1600
+
+    def recognize(_samples, *, sample_rate, language="auto"):
+        assert sample_rate == 16000
+        return language
+
+    model = local_speech.Model.__new__(local_speech.Model)
+    model.spec = "whisper:small"
+    model.options = {}
+    model.np = SimpleNamespace(frombuffer=lambda _pcm, _dtype: Samples(), int16=object(), float32=object())
+    model.asr = SimpleNamespace(recognize=recognize)
+    pcm = b"\x01\x00" * 1600
+
+    assert model.transcribe(pcm, 16000, "en") == "en"
+    assert model.transcribe(pcm, 16000) == "auto"
+    assert model.transcribe(pcm, 16000, "invalid") == "auto"
+    model.spec = "whisper:turbo"
+    assert model.transcribe(pcm, 16000, "en") == "auto"
 
 
 @pytest.fixture

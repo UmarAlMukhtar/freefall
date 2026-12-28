@@ -395,6 +395,16 @@ RECOVERY_HINTS = {
 }
 MAX_RECOVERIES = 2  # refusals in a row before the task stops
 FOCUS_REPORT_LAG_S = 1.2  # a client.state this long after a focus move reflects it
+LINUX_BACKGROUND_INPUT_REFUSAL = (
+    "bad_command: background mode on Linux acts on elements only (press #N, type #N, focus #N); "
+    "pointer and keys need drive mode"
+)
+LINUX_BACKGROUND_RECOVERY = (
+    "The last input did not run. Use the latest element table to continue at the first unfinished step. "
+    "Do not repeat steps that already succeeded. For a button, use press #N with the actionable control's ID. "
+    "Skip duplicate text labels. For text entry use type #N. "
+    "If there is no matching control, tell the user. Never use coordinates or keyboard shortcuts."
+)
 
 
 def _cmd_serial(cmd_id) -> int:
@@ -404,11 +414,32 @@ def _cmd_serial(cmd_id) -> int:
     return 0
 
 
-def recoverable(error, mode):
+def recoverable(error, mode, platform=None):
     """The planner hint for a client refusal it may recover from, else None."""
     if not isinstance(error, str) or mode not in ("background", "dry-run"):
         return None
-    return RECOVERY_HINTS.get(error.split(":")[0].strip())
+    code = error.split(":")[0].strip()
+    if mode == "background" and platform == "linux":
+        if code == "background_focus":
+            return (
+                "Background cannot focus this element. Use type #N for text entry or press #N for an actionable "
+                "control listed this turn. If neither applies, tell the user."
+            )
+        if code == "no_target_app":
+            return "No app is available to receive input. Tell the user to share the app they want to use."
+    return RECOVERY_HINTS.get(code)
+
+
+def linux_background_recovery(error, mode, platform, verdict, recoveries):
+    if (
+        error == LINUX_BACKGROUND_INPUT_REFUSAL
+        and mode == "background"
+        and platform == "linux"
+        and verdict in ("allow", "confirm")
+        and recoveries < MAX_RECOVERIES
+    ):
+        return LINUX_BACKGROUND_RECOVERY
+    return None
 
 
 def client_to_session(at, frame):
@@ -573,7 +604,18 @@ class SessionBrain(Brain):
             if error == "stale_target":
                 if not await s.ring.wait_for(lambda f: f.seq > frame.seq, 5):
                     self.killswitch.trigger("no fresh frame")
-            elif (hint := recoverable(error, s.mode)) and self._recoveries < MAX_RECOVERIES:
+            elif s.sent_cmd_id == cmd_id and (
+                hint := linux_background_recovery(
+                    error, s.mode, getattr(s, "platform", None), timing.extra.get("verdict"), self._recoveries
+                )
+            ):
+                self._recoveries += 1
+                self.feedback.append(hint)
+            elif (
+                timing.extra.get("verdict") != "deny"
+                and (hint := recoverable(error, s.mode, getattr(s, "platform", None)))
+                and self._recoveries < MAX_RECOVERIES
+            ):
                 # The client refused the line and posted nothing: tell the
                 # planner why and let it try another way on the next turn.
                 self._recoveries += 1

@@ -1354,3 +1354,58 @@ fn dry_run_types_nothing_so_it_is_never_refused() {
     assert_eq!(r[0]["observed"]["via"], json!("dry-run"));
     assert!(h.posted.borrow().is_empty());
 }
+
+#[test]
+fn shared_scope_refuses_raw_input_and_other_session_configurations() {
+    let (mut c, mut brain, _h) = session(Mode::Background, true);
+    c.cfg.scope = CaptureScope::FullScreenTarget {
+        display: 1,
+        binding: APP,
+        name: "FixtureApp".into(),
+    };
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([
+            {"cmd_id": "c1", "line": "click 10 10", "frame_seq": 1},
+            {"cmd_id": "c2", "line": "press return", "frame_seq": 1},
+        ]),
+    );
+    for result in r {
+        assert_eq!(result["ok"], false);
+        assert_eq!(
+            result["error"],
+            "shared app accepts only bound accessibility element commands"
+        );
+    }
+
+    assert!(
+        c.start(T)
+            .unwrap_err()
+            .contains("shared app requires Linux Background mode")
+    );
+    assert!(brain.idle());
+}
+
+#[test]
+fn queued_shared_stop_suppresses_the_first_frame_and_request() {
+    for before_capture in [true, false] {
+        let (mut c, mut brain, _h) = session(Mode::Background, true);
+        c.cfg.scope = CaptureScope::FullScreenTarget {
+            display: 1,
+            binding: APP,
+            name: "FixtureApp".into(),
+        };
+        c.set_user_monitor(monitor(vec![vec![esc(1.0), esc(1.2)]]));
+        if before_capture {
+            assert!(!c.capture_once().unwrap());
+        }
+        c.send_text("read the screen").unwrap();
+        assert!(c.stopped());
+        assert_eq!(
+            brain.expect("computer.input.nack"),
+            json!({"scope": "escape", "cmd_ids": [], "released": []})
+        );
+        assert!(brain.idle());
+    }
+}
