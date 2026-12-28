@@ -62,7 +62,8 @@ done
 for name in freefall_voice overlay action calculator dictation local_actions hosted listener transcribe point wait_for_session \
             youtube youtube_channels youtube_lookup youtube_navigation youtube_view spotify media speech_names accent command_learning playlists understand preview app_goal \
             conversation personal_memory chat_history speaker speaker_setup memory_panel \
-            session_tasks preferences ink gestures gesture_review visual_target desktop_turn native_view text_input glyph_pointer glyph_launcher grounded; do
+            session_tasks preferences ink gestures gesture_review visual_target desktop_turn native_view text_input \
+            glyph_pointer glyph_launcher grounded draft_request; do
     [[ -s "$source_dir/$name.py" ]] || {
         printf 'Voice source missing: %s.py\n' "$name" >&2
         exit 1

@@ -22,6 +22,8 @@ LAUNCH_TIMEOUT = 5.0
 POLL_INTERVAL = 0.06
 RESULT_LIMIT = 80
 FIELD_SETTLING_TOLERANCE = 0.001
+LEGACY_APPEND_LIMIT = 4
+MAX_APPEND_LIMIT = 8
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._()+&'-]{0,63}\Z")
 DESKTOP_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 
@@ -73,6 +75,13 @@ def _state(value, *, activated=False):
     if value.get("interrupted") and not (activated and not value["shown"]):
         raise glyph_pointer.GestureInterrupted("Glyph search was interrupted.")
     return value
+
+
+def _append_limit(state):
+    limit = state.get("appendLimit", LEGACY_APPEND_LIMIT)
+    if type(limit) is not int or not 1 <= limit <= MAX_APPEND_LIMIT:
+        raise _unverified()
+    return limit
 
 
 def _rect(value, width, height):
@@ -167,7 +176,9 @@ def _poll(timeout, read, check):
     raise _unverified()
 
 
-def launch(desktop_id, display_name, keys, *, check, progress, observe=None) -> bool:
+def launch(
+    desktop_id, display_name, keys, *, check, progress, observe=None, remember_window=None, before_activate=None
+) -> bool:
     """Open Glyph, search and click one matching application, then verify focus."""
     if (
         type(desktop_id) is not str
@@ -176,6 +187,8 @@ def launch(desktop_id, display_name, keys, *, check, progress, observe=None) -> 
         or display_name != display_name.strip()
         or not NAME.fullmatch(display_name)
         or not keys
+        or (before_activate is None) != (remember_window is None)
+        or (before_activate is not None and not (callable(before_activate) and callable(remember_window)))
     ):
         raise _unverified()
     check()
@@ -194,9 +207,12 @@ def launch(desktop_id, display_name, keys, *, check, progress, observe=None) -> 
         _state(opened)
         if not owned or not opened["shown"]:
             raise _unverified()
+        append_limit = _append_limit(opened)
 
         def ready():
             state = _state(_call(shell, "inspect"))
+            if state.get("ready") is True and _append_limit(state) != append_limit:
+                raise _unverified()
             return _field(state, "") if state.get("ready") is True else None
 
         field = _poll(OPEN_TIMEOUT, ready, check)
@@ -204,26 +220,28 @@ def launch(desktop_id, display_name, keys, *, check, progress, observe=None) -> 
         guard.bind(width, height)
         progress("Searching for the app in Glyph")
         prefix = ""
-        chunk_size = min(4, math.ceil(len(display_name) / 4))
+        chunk_size = min(append_limit, math.ceil(len(display_name) / 4))
         for start in range(0, len(display_name), chunk_size):
             chunk = display_name[start : start + chunk_size]
             # The bridge validates the currently focused field and old prefix before insertion.
             guard.verify()
             state = _state(_call(shell, "append", prefix, chunk))
             prefix += chunk
-            if not _same_field(state, prefix, field):
+            if _append_limit(state) != append_limit or not _same_field(state, prefix, field):
                 raise _unverified()
 
         def read_target():
             guard.verify()
             state = _state(_call(shell, "inspect"))
-            if not _same_field(state, prefix, field):
+            if _append_limit(state) != append_limit or not _same_field(state, prefix, field):
                 raise _unverified()
             return _target(state, desktop_id, display_name, width, height)
 
         rect = _poll(SEARCH_TIMEOUT, read_target, check)
 
         def revalidate():
+            if before_activate is not None and before_activate() is False:
+                raise _unverified()
             if read_target() != rect:
                 raise _unverified()
 
@@ -239,14 +257,18 @@ def launch(desktop_id, display_name, keys, *, check, progress, observe=None) -> 
         def launch_closed():
             return not _state(_call(shell, "inspect"), activated=True)["shown"] and guard.closed(observe=postcheck)
 
+        def foreground_identity():
+            return local_actions._window_identity(local_actions._hypr_windows("activewindow"), keys)
+
         _poll(LAUNCH_TIMEOUT, launch_closed, postcheck)
-        return bool(
-            _poll(
-                LAUNCH_TIMEOUT,
-                lambda: local_actions._window_identity(local_actions._hypr_windows("activewindow"), keys),
-                postcheck,
-            )
-        )
+        identity = _poll(LAUNCH_TIMEOUT, foreground_identity, postcheck)
+        if remember_window is not None:
+            postcheck()
+            if not guard.closed(observe=postcheck) or foreground_identity() != identity:
+                raise _unverified()
+            postcheck()
+            remember_window(identity)
+        return True
     finally:
         if owned:
             try:

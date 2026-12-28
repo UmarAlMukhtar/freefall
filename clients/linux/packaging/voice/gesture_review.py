@@ -184,22 +184,23 @@ def review(
     )
 
 
-def review_launch(target, display_name, *, cancelled, countdown_allowed=None):
-    """Review opening or focusing one resolved installed application."""
-    if not display_name or _clean(display_name, 64) != display_name:
+def review_launch(target, display_name, *, cancelled, countdown_allowed=None, draft=False):
+    """Review opening an installed app, with an optional unsent draft."""
+    if type(draft) is not bool or not display_name or _clean(display_name, 64) != display_name:
         return False
     return _review(
         target,
         None,
-        description="Open or focus the installed app",
+        description="Type in empty draft · No submit" if draft else "Open or focus the installed app",
         cancelled=cancelled,
         timeout=15.0,
         countdown_allowed=countdown_allowed,
         launch_name=display_name,
+        **({"launch_draft": True} if draft else {}),
     )
 
 
-def _review(target, gesture, *, description, cancelled, timeout, countdown_allowed, launch_name=""):
+def _review(target, gesture, *, description, cancelled, timeout, countdown_allowed, launch_name="", launch_draft=False):
     import gestures
 
     try:
@@ -353,7 +354,11 @@ def _review(target, gesture, *, description, cancelled, timeout, countdown_allow
         card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7)
         card.get_style_context().add_class("freefall-review-card")
         popover.add(card)
-        heading = Gtk.Label(label="Open application" if launch_name else _heading(gesture), xalign=0)
+        if launch_name:
+            title = "Open app and type" if launch_draft else "Open application"
+        else:
+            title = _heading(gesture)
+        heading = Gtk.Label(label=title, xalign=0)
         heading.get_style_context().add_class("freefall-review-title")
         card.pack_start(heading, False, False, 0)
         app = Gtk.Label(label=app_name, xalign=0)

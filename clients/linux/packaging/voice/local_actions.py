@@ -420,6 +420,29 @@ def _app_window_keys(desktop_id, display_name, app):
     return set(filter(None, map(_window_key, values)))
 
 
+_GENERIC_WINDOW_CLASS = re.compile(
+    r"(?:electron|chromium|chrome|cef|webkit|python|pypy|ruby|perl|node|nodejs|java|javaw|wine|dotnet|"
+    r"nwruntime|qt|gtk|sh|bash|dash|zsh|fish|busybox|flatpak|env|app|application|unknown)\d*\Z"
+)
+_GLYPH_WINDOW_ALIASES = {
+    "org.mozilla.firefox.desktop": ("firefox",),
+    "com.brave.Browser.desktop": ("brave-browser",),
+    "com.spotify.Client.desktop": ("spotify",),
+    VSCODE_DESKTOP_ID: ("code",),
+}
+
+
+def _glyph_window_keys(desktop_id, _display_name, app):
+    # Display names and executable basenames can be shared by unrelated
+    # windows. Bind only desktop IDs and specific declared window classes.
+    values = [
+        desktop_id.removesuffix(".desktop"),
+        getattr(app, "get_string", lambda _key: None)("StartupWMClass"),
+        *_GLYPH_WINDOW_ALIASES.get(desktop_id, ()),
+    ]
+    return {key for value in values if (key := _window_key(value)) and not _GENERIC_WINDOW_CLASS.fullmatch(key)}
+
+
 def _hypr_windows(command):
     output = subprocess.check_output(["/usr/bin/hyprctl", command, "-j"], timeout=1, stderr=subprocess.DEVNULL)
     return json.loads(output)
@@ -630,10 +653,15 @@ def _app_initialism(name):
     return name
 
 
-def _resolve_app(name, api):
+def _resolve_app(name, api, *, glyph=False):
     """Return one installed entry or a descriptive failure without activating it."""
+    default_browser = None
     if name in ("browser", "web browser"):
-        return _browser_entry(api) or "Could not identify your default browser. Try naming the browser."
+        default_browser = _browser_entry(api)
+        if default_browser is None:
+            return "Could not identify your default browser. Try naming the browser."
+        if not glyph:
+            return default_browser
     entries = []
     seen = set()
     unavailable = False
@@ -663,14 +691,41 @@ def _resolve_app(name, api):
                 unavailable |= id_matches or name_matches
                 continue
             entries.append((desktop.name, display_name, app))
+    ambiguous = "More than one app matches that name. Please use the full app name."
+
+    def exact_match(entry):
+        entry_id, display_name, _ = entry
+        return clean(display_name) == name or entry_id.removesuffix(".desktop").casefold() == name
+
+    def verify_entry(entry, chosen_ids=()):
+        if glyph:
+            desktop_id, display_name, _ = entry
+            label = clean(display_name)
+            keys = _glyph_window_keys(*entry)
+            if not keys:
+                return "Could not identify a reliable window class for that application."
+            for other in entries:
+                if other[0] == desktop_id:
+                    continue
+                if (
+                    clean(other[1]) == label
+                    or (other[0] not in chosen_ids and exact_match(other))
+                    or keys & _glyph_window_keys(*other)
+                ):
+                    return ambiguous
+        return entry
+
+    if default_browser is not None:
+        return verify_entry(default_browser)
+
     # Known alternatives are ordered preferences, such as the default file manager.
     for desktop_id in APP_ALIASES.get(name, ()):
         for entry_id, display_name, app in entries:
             if entry_id == desktop_id:
-                return entry_id, display_name, app
+                return verify_entry((entry_id, display_name, app), alias_ids)
     matches = {}
     for desktop_id, display_name, app in entries:
-        if clean(display_name) == name or desktop_id.removesuffix(".desktop").casefold() == name:
+        if exact_match((desktop_id, display_name, app)):
             matches.setdefault(desktop_id, (display_name, app))
     if not matches and not unavailable:
         normalized = _app_initialism(name)
@@ -686,12 +741,12 @@ def _resolve_app(name, api):
             matches[desktop_id] = display_name, app
     if len(matches) != 1:
         if matches:
-            return "More than one app matches that name. Please use the full app name."
+            return ambiguous
         if unavailable or not canonical_app_name(name):
             return f"I couldn't find an installed app called {name}."
         return MissingApp(name)
     desktop_id, (display_name, app) = next(iter(matches.items()))
-    return desktop_id, display_name, app
+    return verify_entry((desktop_id, display_name, app))
 
 
 def known_app(name: str) -> bool:
@@ -706,22 +761,100 @@ def known_app(name: str) -> bool:
 
 def glyph_entry(name: str):
     """Resolve the desktop's own visible entry without launching it."""
-    return _resolve_app(name, gio())
+    return _resolve_app(name, gio(), glyph=True)
 
 
-def launch_glyph_entry(entry, *, check, progress, observe=None):
+def eligible_glyph_draft_entry(entry):
+    from gestures import PRIVATE
+
+    desktop_id, display_name, app = entry
+    attributes = (desktop_id, display_name, app.get_string("StartupWMClass"), app.get_executable())
+    identity = " ".join(value for value in attributes if isinstance(value, str))
+    categories = set((app.get_categories() or "").split(";"))
+    # Some applications reinterpret insertion or disclose it to a service
+    # without a submit action.
+    return (
+        not app.get_boolean("Terminal")
+        and not categories & {"TerminalEmulator", "WebBrowser", "RemoteAccess", "InstantMessaging", "Email"}
+        and not PRIVATE.search(identity)
+        and not re.search(r"(?:^|[ /.-])(?:bash|zsh|fish|tmux|console|ptyxis|shell|ssh)(?:$|[ /.-])", identity, re.I)
+    )
+
+
+def _glyph_clients(keys):
+    windows = _hypr_windows("clients")
+    if not isinstance(windows, list):
+        raise ValueError("Could not verify the app window inventory.")
+    addresses = set()
+    for window in windows:
+        if not isinstance(window, dict):
+            raise ValueError("Could not verify the app window inventory.")
+        address = window.get("address")
+        if (
+            not isinstance(address, str)
+            or re.fullmatch(r"0x[1-9a-f][0-9a-f]{0,15}", address, re.I) is None
+            or address.casefold() in addresses
+            or not isinstance(window.get("class"), str)
+            or not isinstance(window.get("initialClass"), str)
+            or type(window.get("pid")) is not int
+            or window["pid"] < 0
+        ):
+            raise ValueError("Could not verify the app window inventory.")
+        addresses.add(address.casefold())
+    return [window for window in windows if _window_matches(window, keys)]
+
+
+def glyph_foreground_identity(entry):
+    """Return an identity only when one matching client is also the foreground."""
+    keys = _glyph_window_keys(*entry)
+    windows = _glyph_clients(keys)
+    if len(windows) != 1:
+        return None
+    identity = _window_identity(windows[0], keys)
+    if identity is not None and _window_identity(_hypr_windows("activewindow"), keys) == identity:
+        return identity
+    return None
+
+
+def launch_glyph_entry(entry, *, check, progress, observe=None, remember_window=None):
     """Focus one existing app window or open the resolved entry through Glyph."""
     from glyph_launcher import launch
 
     desktop_id, display_name, app = entry
-    keys = _app_window_keys(desktop_id, display_name, app)
+    keys = _glyph_window_keys(desktop_id, display_name, app)
+    if not keys:
+        raise ValueError("Could not identify a reliable window class for that application.")
     check()
-    if _existing_window(keys, before_focus=check, observe=observe) is not None:
+
+    def draft_window_absent():
+        check()
+        windows = _glyph_clients(keys)
+        check()
+        return not windows
+
+    def before_activate():
+        if not draft_window_absent():
+            raise ValueError("A matching app window appeared before activation.")
+
+    def bind_activated_window(identity):
+        check()
+        foreground = glyph_foreground_identity(entry)
+        if foreground is None or foreground != identity:
+            raise ValueError("Could not verify a unique new app window at activation.")
+        check()
+        remember_window(identity)
+
+    if remember_window is not None and not draft_window_absent():
+        return "That app already has a window open. Open-and-draft needs a fresh app window."
+    if remember_window is None and _existing_window(keys, before_focus=check, observe=observe) is not None:
         result = f"Focused {display_name}."
     else:
         callbacks = {"check": check, "progress": progress}
         if observe is not None:
             callbacks["observe"] = observe
+        if remember_window is not None:
+            callbacks["remember_window"] = bind_activated_window
+            callbacks["before_activate"] = before_activate
         if launch(desktop_id, display_name, keys, **callbacks) is not True:
             return f"Could not confirm that {display_name} opened. Check your desktop before trying again."
         result = f"Opened {display_name}."

@@ -24,15 +24,21 @@ VOICE_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(VOICE_DIR))
 try:
     import command_learning
+    import draft_request
     import grounded
     from conversation import clean_turn
     from session_tasks import (
         Request,
         SessionTasks,
+        cancelled_launch_report,
         contains_dictation_request,
         dictation_leadin,
         interruption_control,
+        launch_interruption,
+        pending_stop_hold,
+        private_preview,
         private_request,
+        provisional_draft,
         redirect_text,
     )
 
@@ -75,6 +81,15 @@ DICTATION_FAILURES = {
     "too_long": "Try dictating a shorter passage.",
     "mixed": "Say what you want to type in a separate request.",
 }
+DRAFT_PROGRESS = {
+    "Confirm your stop shortcut": "Press your configured Freefall stop shortcut once now.",
+    "Stop shortcut ready": "Press it again at any time to stop.",
+    "Preparing your view": "Using the monitor approved in Freefall settings.",
+    "Opening Glyph": "",
+    "Searching for the app in Glyph": "",
+    "Selecting the visible result": "",
+    "Checking for an empty draft field": "",
+}
 LOCK_NAMES = {"hyprlock", "swaylock", "gtklock", "i3lock", "waylock", "betterlockscreen", "xsecurelock"}
 
 
@@ -100,6 +115,8 @@ def valid_player(value) -> str | None:
 
 def control_command(text: str) -> str | None:
     """Recognize exact control phrases without interpreting dictation as controls."""
+    if launch_interruption(text):
+        return "stop"
     command = command_prefix(text.lower())
     command = re.sub(r"^(?:hey[\s,]+)?free[\s-]*fall[\s,.:;!?–—-]+", "", command)
     command = command_prefix(command)
@@ -537,6 +554,8 @@ class Coordinator:
         self.listener_ready = False
         self.signal_lost = False
         self.intent_active = False
+        self.preview_private = False
+        self.preview_draft = False
         self.intent_token = None
         self.intent_followup_confirmed = False
         self.intent_started_during_action = False
@@ -1578,7 +1597,9 @@ class Coordinator:
             if not isinstance(text, str) or len(text) > MAX_REQUEST:
                 return
             # Avoid rendering credentials, private dictation or a mixed request.
-            if private_request(text):
+            self.preview_private = self.preview_private or private_preview(text)
+            self.preview_draft = self.preview_draft or provisional_draft(text)
+            if self.preview_private:
                 text = ""
             update = getattr(self.overlay, "preview", None)
             if update is not None:
@@ -1687,6 +1708,8 @@ class Coordinator:
             if self.action is None:
                 self.action_can_follow = False
             self.intent_active = True
+            self.preview_private = False
+            self.preview_draft = False
             self.intent_token = token
             self.intent_followup_confirmed = confirmed_followup
             self.intent_started_during_action = (
@@ -1711,6 +1734,9 @@ class Coordinator:
             confirmed_followup = self.intent_followup_confirmed
             fresh_request = self.intent_started_during_action
             text = event.get("text", "")
+            if self.preview_draft and not draft_request.matches_shape(text):
+                self.listener_event({"event": "empty", "reason": "draft_unconfirmed", "token": token})
+                return
             self.intent_active = False
             self.intent_token = None
             self.intent_followup_confirmed = False
@@ -1742,6 +1768,8 @@ class Coordinator:
         elif name == "empty":
             reason = event.get("reason")
             matching_intent = self.intent_active and token == self.intent_token
+            if matching_intent and self.preview_draft and reason != "too_long":
+                reason = "draft_unconfirmed"
             initial_wake = matching_intent and token is None and not self.followup_open
             resume_open = (
                 matching_intent
@@ -1749,7 +1777,14 @@ class Coordinator:
                 and self.followup_open
                 and self.intent_followup_confirmed
                 and reason
-                in {"unintelligible", "no_request", "incomplete_request", "incomplete_app_launch", "too_long"}
+                in {
+                    "unintelligible",
+                    "no_request",
+                    "incomplete_request",
+                    "incomplete_app_launch",
+                    "draft_unconfirmed",
+                    "too_long",
+                }
             )
             if (self.followup_open or reason == "wake_only") and not matching_intent:
                 return
@@ -1787,12 +1822,15 @@ class Coordinator:
                         "too_long": "Please split that into a few requests.",
                         "incomplete_request": "I only heard the start. Try saying the request again.",
                         "incomplete_app_launch": "I only heard the start. Try saying the request again.",
+                        "draft_unconfirmed": "I couldn't confirm the draft. Try saying the request again.",
                     }.get(reason, "I didn't catch that. Try saying it again.")
                     self.spoken_result("listening", retry_prompt, eligible=True)
                 elif reason == "wake_unconfirmed" and initial_wake and self.continuous_followup():
                     self.idle()
                 elif reason == "wake_unconfirmed":
                     self.result("error", "I couldn't confirm the wake phrase", "Say “Hey Freefall” to try again.")
+                elif reason == "draft_unconfirmed":
+                    self.result("error", "I couldn't confirm the draft", "Try saying the request again.")
                 elif reason in ("incomplete_request", "incomplete_app_launch"):
                     self.result("error", "I only heard the start of that request.", "Say “Hey Freefall” and try again.")
                 elif reason == "no_request":
@@ -1915,9 +1953,11 @@ class Coordinator:
             or not isinstance(text, str)
         ):
             return
-        text = text.strip()
+        raw_text = text.lstrip()
+        exact_draft = draft_request.parse(raw_text) is not None
+        text = raw_text if exact_draft else raw_text.rstrip()
         original = text
-        if typed and len(text) <= MAX_REQUEST:
+        if typed and not exact_draft and len(text) <= MAX_REQUEST:
             text = normalize_typed_command(text)
         if not text or len(text) > MAX_REQUEST:
             self.clear_context()
@@ -1927,6 +1967,13 @@ class Coordinator:
             self.apply_lock(True)
             return
         control = control_command(original)
+        if control is None and (
+            self.tasks.queued or interrupted_request is not None or self.action is not None and not self.action_complete
+        ):
+            if cancelled_launch_report(original):
+                control = "stop"
+            elif queued_request is None and pending_stop_hold(original, spoken=not typed):
+                control = "pause_tasks"
         if self.calibrating and control not in {"stop", "pause", "sleep", "settings", "end"}:
             return
         if not typed and speaker not in (None, "owner"):
@@ -1956,8 +2003,8 @@ class Coordinator:
             interrupted_request = None
         local = os.environ.get("FREEFALL_ASSISTANT_BACKEND") == "local"
         metadata = {} if typed else {"voice": True}
-        open_memory = local and not typed and speaker is None and spoken_memory_enabled()
-        private = private_request(text)
+        private = exact_draft or private_request(original) or private_request(text)
+        open_memory = local and not typed and not private and speaker is None and spoken_memory_enabled()
         if control is None:
             request = queued_request or Request(original if typed else text, typed, followup, speaker, private)
             targets_interruption = (
@@ -2384,15 +2431,25 @@ class Coordinator:
         detail = detail[:MAX_RESULT] if isinstance(detail, str) else ""
         active_private = self.tasks.active is not None and self.tasks.active.private
         if self.dictating:
-            text = (
-                "Inserting dictated text"
+            draft_status = (
+                text
                 if name == "status"
-                else "Text inserted."
-                if name == "done"
-                else "Could not insert dictated text."
+                and text in DRAFT_PROGRESS
+                and active_private
+                and self.action_local
+                and self.action_gate
+                and any(scope == "input" for scope, _ in self.input_tickets)
+                and not self.tasks.active.typed
+                and draft_request.parse(self.tasks.active.text) is not None
+                else ""
             )
-            reason = event.get("dictation_reason")
-            detail = DICTATION_FAILURES.get(reason, "") if name == "error" and isinstance(reason, str) else ""
+            if name == "status":
+                text = draft_status or "Inserting dictated text"
+                detail = DRAFT_PROGRESS.get(draft_status, "")
+            else:
+                text = "Text inserted." if name == "done" else "Could not insert dictated text."
+                reason = event.get("dictation_reason")
+                detail = DICTATION_FAILURES.get(reason, "") if name == "error" and isinstance(reason, str) else ""
         elif active_private:
             text = {
                 "status": "Working on a private request",

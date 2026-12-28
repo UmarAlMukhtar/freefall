@@ -174,10 +174,10 @@ def available() -> bool:
         return False
 
 
-def _read(command: str):
+def _read_hyprctl(*args: str) -> bytes:
     try:
         result = subprocess.run(
-            [HYPRCTL, command, "-j"],
+            [HYPRCTL, *args],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -186,8 +186,16 @@ def _read(command: str):
         )
         if len(result.stdout) > 1_000_000:
             raise ValueError
-        return json.loads(result.stdout)
+        return result.stdout
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Could not read the current Hyprland desktop state.") from exc
+
+
+def _read(command: str):
+    output = _read_hyprctl(command, "-j")
+    try:
+        return json.loads(output)
+    except ValueError as exc:
         raise ValueError("Could not read the current Hyprland desktop state.") from exc
 
 
@@ -289,8 +297,7 @@ def _monitor_snapshot(monitors, ident: int, workspace: int) -> tuple:
         raise ValueError("Could not read the focused display geometry.") from exc
 
 
-def _cursor() -> tuple[float, float]:
-    raw = _read("cursorpos")
+def _cursor_snapshot(raw) -> tuple[float, float]:
     try:
         pos = raw["x"], raw["y"]
         if all(type(v) in (int, float) and abs(v) <= MAX_ORIGIN and math.isfinite(v) for v in pos):
@@ -298,6 +305,10 @@ def _cursor() -> tuple[float, float]:
     except (KeyError, TypeError):
         pass
     raise ValueError("Could not read the current cursor position.")
+
+
+def _cursor() -> tuple[float, float]:
+    return _cursor_snapshot(_read("cursorpos"))
 
 
 def _require_unlocked(locked: Callable[[], bool]):

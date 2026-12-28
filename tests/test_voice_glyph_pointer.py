@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import importlib
+import json
 from pathlib import Path
 import sys
 
@@ -19,8 +20,9 @@ def pointer_guard(monkeypatch):
     monkeypatch.setenv("HYPRLAND_INSTANCE_SIGNATURE", "fixture")
     monkeypatch.setenv("WAYLAND_DISPLAY", "fixture")
     state = {"cursor": (1000, 100), "entries": [], "workspace": 2, "sent": [], "cancelled": False}
+    state.update(batch_count=0, single_reads=[], foreground={})
 
-    def read(command):
+    def snapshot(command):
         if command == "monitors":
             return [
                 {
@@ -39,8 +41,22 @@ def pointer_guard(monkeypatch):
             ]
         if command == "layers":
             return {"DP-1": {"levels": {"0": [], "1": [], "2": [], "3": state["entries"]}}}
+        if command == "cursorpos":
+            return dict(zip(("x", "y"), state["cursor"]))
         assert command == "activewindow"
-        return {}
+        return state["foreground"]
+
+    def read(command):
+        state["single_reads"].append(command)
+        return snapshot(command)
+
+    def read_hyprctl(*args):
+        assert args == ("--batch", "j/monitors ; j/activewindow ; j/layers ; j/cursorpos")
+        state["batch_count"] += 1
+        if "batch_override" in state:
+            return state["batch_override"]
+        names = ("monitors", "activewindow", "layers", "cursorpos")
+        return "\n\n".join(json.dumps(snapshot(name), indent=2) for name in names).encode()
 
     def check():
         if state["cancelled"]:
@@ -70,6 +86,7 @@ def pointer_guard(monkeypatch):
         )
 
     monkeypatch.setattr(module, "_read", read)
+    monkeypatch.setattr(module, "_read_hyprctl", read_hyprctl)
     monkeypatch.setattr(module, "_cursor", lambda: state["cursor"])
     monkeypatch.setattr(module, "_transport", transport)
     monkeypatch.setattr(module.time, "sleep", lambda _seconds: None)
@@ -136,7 +153,7 @@ def test_glyph_guard_refuses_already_open_launcher(pointer_guard):
     assert not state["sent"]
 
 
-@pytest.mark.parametrize("change", ("geometry", "cursor", "workspace", "replaced", "overlay", "cancel"))
+@pytest.mark.parametrize("change", ("geometry", "cursor", "workspace", "foreground", "replaced", "overlay", "cancel"))
 def test_glyph_guard_rechecks_after_target_validation(pointer_guard, change):
     module, guard, state, show = pointer_guard
     guard.before_open()
@@ -150,6 +167,17 @@ def test_glyph_guard_rechecks_after_target_validation(pointer_guard, change):
             state["cursor"] = 1405, 400
         elif change == "workspace":
             state["workspace"] = 3
+        elif change == "foreground":
+            state["foreground"] = {
+                "pid": 321,
+                "address": "0xabcd",
+                "class": "OtherApp",
+                "mapped": True,
+                "workspace": {"id": 2},
+                "at": [810, 10],
+                "size": [800, 500],
+                "monitor": 1,
+            }
         elif change == "replaced":
             state["entries"][0]["address"] = "0xbeef"
         elif change == "overlay":
@@ -160,3 +188,48 @@ def test_glyph_guard_rechecks_after_target_validation(pointer_guard, change):
     with pytest.raises(module.GestureInterrupted):
         guard.activate((600, 400), lambda *_: None, changed)
     assert "click" not in state["sent"]
+
+
+def test_glyph_guard_reads_one_fresh_batch_for_each_verification(pointer_guard):
+    module, guard, state, show = pointer_guard
+    guard.before_open()
+    show()
+    guard.bind(1280, 800)
+    assert state["batch_count"] == 1
+    single_reads = state["single_reads"].copy()
+    guard.verify()
+    state["cursor"] = (1050, 100)
+    with pytest.raises(module.GestureInterrupted):
+        guard.verify()
+    assert state["batch_count"] == 3
+    assert state["single_reads"] == single_reads
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"[] {} {}",
+        b"[] {} {} {",
+        b"[] {} {} {} {}",
+        b"[] {} {} {} ok",
+        b"[]{} {} {}",
+        b"[] {} {} {}x",
+        b"{} [] {} {}",
+        b"[] {} [] {}",
+        b'[] {} {} {"x": 1, "x": 2, "y": 3}',
+        b'[] {} {} {"x": NaN, "y": 3}',
+        b'[] {} {} {"x": 1, "y": 3}\xff',
+    ],
+)
+def test_glyph_guard_rejects_malformed_batch_without_single_read_fallback(pointer_guard, payload):
+    module, guard, state, show = pointer_guard
+    guard.before_open()
+    show()
+    guard.bind(1280, 800)
+    single_reads = state["single_reads"].copy()
+    state["batch_override"] = payload
+    with pytest.raises(module.GestureInterrupted, match="launcher, desktop or cursor changed"):
+        guard.activate((600, 400), lambda *_: None, lambda: True)
+    assert state["batch_count"] == 2
+    assert state["single_reads"] == single_reads
+    assert state["sent"] == []

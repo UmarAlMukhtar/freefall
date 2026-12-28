@@ -20,6 +20,12 @@ import sys
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from draft_request import matches_shape as matches_draft_shape
+finally:
+    sys.path.pop(0)
+
 RATE = 16000
 FRAME_SAMPLES = 320  # 20 ms
 FRAME_BYTES = FRAME_SAMPLES * 2
@@ -290,6 +296,8 @@ def command_after_wake(text: str, *, leading_only: bool = False) -> str | None:
     remainder = text[match.end() :].lstrip(WAKE_SEPARATORS)
     while adjacent := WAKE_PATTERN.match(remainder):
         remainder = remainder[adjacent.end() :].lstrip(WAKE_SEPARATORS)
+    if matches_draft_shape(remainder):
+        return remainder
     return remainder.strip(WAKE_SEPARATORS)
 
 

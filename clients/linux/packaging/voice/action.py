@@ -20,7 +20,7 @@ import local_actions
 import media
 import playlists
 import point
-from session_tasks import contains_dictation_request, dictation_leadin
+from session_tasks import contains_dictation_request, dictation_leadin, launch_interruption
 import speech_names
 import spotify
 import youtube
@@ -124,6 +124,37 @@ _TAB_CLOSE_MENTION = re.compile(
     r"\bclos(?:e|ing)\s+(?:all|every|this|the|my)\s+(?:the\s+|my\s+|current\s+|active\s+|browser\s+)*tabs?\b",
     re.I,
 )
+_MISSING_APP_ACTION_OBJECT = re.compile(
+    r"(?:add|move|put|insert|copy|paste|drag|send|set) (?:for|to|in|into|on|with) "
+    r"(?:(?:the|my) )?([\w .-]{1,80})"
+)
+_APP_ARITHMETIC_FRAGMENT = re.compile(r"(?:add|subtract|multiply|divide) (.{1,80})")
+_ARITHMETIC_APP_SCOPE = re.compile(r"^(?:for|in|inside|on|using) (?:(?:the|my) )?")
+_NON_APP_OPERAND = re.compile(r"\b(?:plus|minus|times|divided|by|from|with|in|on|for|to|and|then)\b")
+
+
+def _ends_in_known_app(target):
+    target = target.removesuffix(" application").removesuffix(" app")
+    return local_actions.canonical_app_name(target) and any(
+        target == name or target.endswith(" " + name) for name in local_actions.APP_ALIASES
+    )
+
+
+def _needs_app_action_detail(text):
+    command = local_actions.clean(text)
+    if match := _MISSING_APP_ACTION_OBJECT.fullmatch(command):
+        return _ends_in_known_app(match[1])
+    if match := _APP_ARITHMETIC_FRAGMENT.fullmatch(command):
+        words = match[1].split()
+        for index in range(1, len(words)):
+            app = _ARITHMETIC_APP_SCOPE.sub("", " ".join(words[index:]), count=1)
+            if (
+                not _NON_APP_OPERAND.search(app)
+                and _ends_in_known_app(app)
+                and calculator.number(" ".join(words[:index])) is not None
+            ):
+                return True
+    return False
 
 
 POLITE_PREFIX = re.compile(
@@ -550,7 +581,11 @@ def reviewed_input(text, report, control):
     return handled is not False
 
 
-def _visible_app_launch(name, report):
+def _glyph_configured():
+    return bool(os.environ.get("FREEFALL_GLYPH_SHELL", "").strip())
+
+
+def _visible_app_launch(name, report, *, draft=None, recognize_spoken_app=False):
     import gestures
     import preferences
     from desktop_turn import _countdown_enabled
@@ -570,8 +605,33 @@ def _visible_app_launch(name, report):
         raise InputInterrupted("The desktop is locked.")
     try:
         entry = local_actions.glyph_entry(name)
+        if (
+            recognize_spoken_app
+            and draft is None
+            and isinstance(entry, local_actions.MissingApp)
+            and entry.name == name
+        ):
+            key = speech_names.key_for(name)
+            if speech_names.valid_key(key):
+                alternative = speech_names.recall(key) or speech_names.target_for(name)
+                if alternative and alternative != name and local_actions.canonical_app_name(alternative):
+                    resolved = local_actions.glyph_entry(alternative)
+                    if isinstance(resolved, tuple):
+                        entry = resolved
+                if isinstance(entry, local_actions.MissingApp):
+                    report_metadata(
+                        report,
+                        "error",
+                        str(entry),
+                        "Say “No, I meant …” with the correct app name.",
+                        unknown_app_key=key,
+                    )
+                    return
         if not isinstance(entry, tuple):
             report("error", str(entry))
+            return
+        if draft is not None and not local_actions.eligible_glyph_draft_entry(entry):
+            report("error", "That app is unavailable for opening and typing a local draft.")
             return
         _, display_name, _ = entry
         if (
@@ -586,6 +646,7 @@ def _visible_app_launch(name, report):
         with View(target, report) as view:
             countdown = _countdown_enabled()
             approval_clock = None
+            expected_window = None
 
             def cancelled(*, immediate=False):
                 if view.cancelled() or lock(immediate=immediate) or not voice_screen_requested():
@@ -599,8 +660,7 @@ def _visible_app_launch(name, report):
                 if cancelled(immediate=True):
                     raise gestures.GestureInterrupted("Application launch stopped.")
 
-            def check():
-                observe()
+            def check_approval():
                 if approval_clock is not None:
                     elapsed = time.monotonic() - approval_clock[0]
                     boot_elapsed = time.clock_gettime(time.CLOCK_BOOTTIME) - approval_clock[1]
@@ -609,16 +669,51 @@ def _visible_app_launch(name, report):
                             "The app launch approval expired. Check the desktop before asking again."
                         )
 
+            def check():
+                observe()
+                check_approval()
+
+            def remember_window(identity):
+                nonlocal expected_window
+                if (
+                    expected_window is not None
+                    or type(identity) is not tuple
+                    or len(identity) != 3
+                    or not isinstance(identity[0], str)
+                    or not gestures.WINDOW_ADDRESS.fullmatch(identity[0])
+                    or type(identity[1]) is not int
+                    or identity[1] <= 1
+                    or type(identity[2]) is not int
+                    or identity[2] <= 0
+                ):
+                    raise gestures.GestureInterrupted("Could not bind the new app window.")
+                observe()
+                expected_window = identity
+
+            def check_draft():
+                check_approval()
+                if cancelled():
+                    raise gestures.GestureInterrupted("Application launch stopped.")
+                if expected_window is None or local_actions.glyph_foreground_identity(entry) != expected_window:
+                    raise gestures.GestureInterrupted("The new app window changed before the draft could be verified.")
+                # The compositor read also takes time. Check the original
+                # approval immediately before delivering any literal text.
+                check()
+
             check()
             if not target.same_view(gestures.capture_target(locked=lock)):
                 raise gestures.GestureInterrupted("Your active window changed before the launch review.")
             report(
                 "status",
-                f"Open {display_name}?",
+                f"Open {display_name} and type a draft?" if draft is not None else f"Open {display_name}?",
                 "Runs after the countdown unless you cancel" if countdown else "Approve or cancel in the review card",
             )
             if not review_launch(
-                target, display_name, cancelled=cancelled, countdown_allowed=_countdown_enabled if countdown else None
+                target,
+                display_name,
+                cancelled=cancelled,
+                countdown_allowed=_countdown_enabled if countdown else None,
+                **({"draft": True} if draft is not None else {}),
             ):
                 raise gestures.GestureInterrupted("Application launch cancelled.")
             approval_clock = time.monotonic(), time.clock_gettime(time.CLOCK_BOOTTIME)
@@ -626,14 +721,35 @@ def _visible_app_launch(name, report):
             if not target.same_view(gestures.capture_target(locked=lock)):
                 raise gestures.GestureInterrupted("The desktop changed before the approved launch.")
             answer = local_actions.launch_glyph_entry(
-                entry, check=check, observe=observe, progress=lambda text: report("status", text)
+                entry,
+                check=check,
+                observe=observe,
+                progress=lambda text: report("status", text),
+                **({"remember_window": remember_window} if draft is not None else {}),
             )
+            if draft is not None and answer.startswith("Opened "):
+                if expected_window is None:
+                    raise gestures.GestureInterrupted("The new app window was not verified.")
+                check()
+                report("status", "Checking for an empty draft field")
+                if dictation.insert_draft(draft, expected_window, check_draft) is True:
+                    report("done", f"Opened {display_name} and typed the draft.")
+                else:
+                    report("error", "Could not verify the draft. Check the new app before asking again.")
+                return
     except InterruptedError as exc:
+        if draft is not None:
+            raise InputInterrupted(
+                "The draft was stopped or unverified. Check the desktop before asking again."
+            ) from None
         raise InputInterrupted(str(exc) or "Application launch stopped.") from exc
     except (ImportError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
-        report("error", "Could not verify the visible app launch.", "Check the desktop before asking again.")
+        message = "Could not verify the draft." if draft is not None else "Could not verify the visible app launch."
+        report("error", message, "Check the desktop before asking again.")
         return
-    if answer.startswith(("Opened ", "Focused ")):
+    if draft is not None:
+        report("error", answer if not answer.startswith(("Opened ", "Focused ")) else "Could not verify the draft.")
+    elif answer.startswith(("Opened ", "Focused ")):
         report("done", str(answer), player=getattr(answer, "player", ""))
     else:
         report("error", answer)
@@ -1136,6 +1252,9 @@ def dispatch(
     if type(personal) is not bool:
         report("error", "Freefall received an invalid personal request.")
         return
+    if launch_interruption(text):
+        report("done", "No app launch was started.")
+        return
     grounded_phrase = grounded.matches(text)
     if point_ref is not None or grounded_phrase:
         if (
@@ -1188,6 +1307,36 @@ def dispatch(
         report("error", "Say what you want to type after the dictation command.")
         return
     if dictation_text is None and has_compound_dictation(original):
+        from draft_request import parse as parse_app_draft
+
+        plan = parse_app_draft(original)
+        if (
+            plan is not None
+            and voice is True
+            and typed_continuation is False
+            and personal is False
+            and screen_context is False
+            and preferred == ""
+            and conversation is None
+            and not correction_key
+            and not previous_command
+            and not _local_only
+            and reviewed_input_available(control)
+            and _glyph_configured()
+        ):
+            draft_app, draft_text = plan
+            if draft_app not in local_actions.SITES and local_actions.canonical_app_name(draft_app):
+                try:
+                    input_report_call(control, _visible_app_launch, draft_app, report, draft=draft_text)
+                except InputInterrupted:
+                    report_metadata(
+                        report,
+                        "error",
+                        "Could not verify the draft. Check the desktop before asking again.",
+                        interrupted=True,
+                        dictation_reason="cancelled",
+                    )
+                return
         report_metadata(report, "error", "Dictation must be a separate command.", dictation_reason="mixed")
         return
     if dictation_text is None and handle_personal_request(text, report, personal=personal and not _local_only):
@@ -1358,12 +1507,18 @@ def dispatch(
             and target not in local_actions.SITES
             and not _local_only
             and local_backend()
-            and os.environ.get("FREEFALL_GLYPH_SHELL", "").strip()
+            and _glyph_configured()
         ):
             if not reviewed_input_available(control):
                 report("error", "Visible app launch requires an active Freefall desktop session.")
             else:
-                input_report_call(control, _visible_app_launch, target, report)
+                input_report_call(
+                    control,
+                    _visible_app_launch,
+                    target,
+                    report,
+                    **({"recognize_spoken_app": True} if voice is True else {}),
+                )
             return
         if _TAB_CLOSE_MENTION.search(text):
             from desktop_turn import browser_close_shortcut
@@ -1440,6 +1595,23 @@ def dispatch(
             name = re.sub(r"^(?:the )?| app$", "", name, flags=re.I)
             target = speech_names.target_for(name)
             if target:
+                if _glyph_configured():
+                    if voice is not True or _local_only or not reviewed_input_available(control):
+                        report("error", "A visible app correction requires an active Freefall desktop session.")
+                        return
+
+                    def save_verified_app_correction(event, message, detail="", **metadata):
+                        if event == "done" and message.startswith(("Opened ", "Focused ")):
+                            learned = speech_names.remember(correction_key, target)
+                            detail = (
+                                "I'll remember that app correction."
+                                if learned
+                                else "Your app correction could not be saved."
+                            )
+                        report_metadata(report, event, message, detail, **metadata)
+
+                    input_report_call(control, _visible_app_launch, target, save_verified_app_correction)
+                    return
                 answer = input_call(control, local_actions.launch_app, target)
                 if not answer.startswith(("Opened ", "Focused ")):
                     report("error", answer)
@@ -1674,6 +1846,9 @@ def dispatch(
         return
     except Exception:
         report("error", "Freefall couldn't complete that local command.", "Try saying it again.")
+        return
+    if voice is True and not _local_only and _needs_app_action_detail(text):
+        report("error", "Say the full action, or say “Open” followed by the app name.")
         return
     hosted_request(text, report, allow_conversation=True)
 

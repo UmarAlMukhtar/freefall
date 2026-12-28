@@ -361,6 +361,15 @@ class RequestInterrupted(RequestError):
     """The native input controller ended the session."""
 
 
+class ScreenRunError(RequestError):
+    """A bounded screen-stage failure with safe text for the assistant card."""
+
+    def __init__(self, stage: str, message: str, detail: str):
+        super().__init__(message)
+        self.stage = stage
+        self.detail = detail
+
+
 def emit(
     event: str,
     text: str,
@@ -1040,6 +1049,69 @@ def input_guard_interrupted(stdout: str) -> bool:
     return False
 
 
+def _screen_run_failure(*, remembered, portal, stop, private, stdout):
+    """Use only observed native stages, never diagnostics or model replies."""
+    completed = False
+    for line in stdout.splitlines():
+        if line.startswith(("say: ", "log: ", "stopped: ", "released: ")):
+            break
+        result = prompt.COMMAND_RESULT.fullmatch(line.rstrip())
+        if result and result[1] == "true":
+            completed = True
+            break
+    if completed:
+        detail = (
+            "The app reported an action before the session ended. Check what changed before giving another command."
+        )
+    elif private:
+        detail = "I couldn't confirm whether anything changed. Check the app before giving another command."
+    else:
+        detail = "Check that the intended screen is visible and look for a sharing prompt."
+
+    granted = portal in {"remembered", "once"}
+    if stop == "confirmed":
+        if granted:
+            return ScreenRunError(
+                "granted_stop_confirmed", "Screen sharing and the stop shortcut were confirmed.", detail
+            )
+        return ScreenRunError(
+            "stop_confirmed_only", "The stop shortcut was confirmed. I couldn't verify the screen.", detail
+        )
+    if stop == "waiting":
+        if granted:
+            return ScreenRunError(
+                "granted_stop_waiting",
+                "Screen sharing was granted. Setup ended during stop-shortcut confirmation.",
+                detail,
+            )
+        return ScreenRunError("stop_waiting", "Setup ended during stop-shortcut confirmation.", detail)
+    if granted:
+        return ScreenRunError(
+            "screen_granted",
+            "Screen sharing was granted. The screen session ended before I could confirm the result.",
+            detail if private or completed else "Keep the intended display visible when asking about it.",
+        )
+    if remembered and portal == "choose":
+        return ScreenRunError(
+            "picker_unconfirmed",
+            "Freefall requested the monitor picker but couldn't confirm a sharing grant.",
+            "The selection may have been declined or unavailable. Check the picker before continuing."
+            if not completed
+            else detail,
+        )
+    if remembered and portal == "restoring":
+        return ScreenRunError(
+            "restore_unconfirmed",
+            "The screen session ended while restoring remembered sharing.",
+            detail,
+        )
+    return ScreenRunError(
+        "screen_stage_unknown",
+        "The screen session ended without reporting its stage.",
+        detail,
+    )
+
+
 def ask_screen(
     text: str,
     private: str = "",
@@ -1155,9 +1227,10 @@ def ask_screen(
         )
 
         portal_status = ""
+        stop_status = ""
 
         def on_stderr(line: str, received: float) -> None:
-            nonlocal portal_status
+            nonlocal portal_status, stop_status
             if remembered and line == "Freefall voice screen: restoring":
                 portal_status = "restoring"
                 emit("status", "Restoring screen sharing", "Using your approved monitor")
@@ -1179,15 +1252,22 @@ def ask_screen(
                     'Next time, check "Remember this choice for future requests".',
                 )
             elif private and (match := prompt.STOP_PROMPT.fullmatch(line)):
+                stop_status = "waiting"
                 emit(
                     "status",
                     "Confirm your stop shortcut",
                     f"Press Super+Shift+F11 now ({match[1]} seconds), again to stop",
                 )
             elif private and line == prompt.STOP_CONFIRMED:
+                stop_status = "confirmed"
                 emit("status", "Working in the selected app", "Press Super+Shift+F11 to stop")
 
-        stdout, stderr = prompt.client_output(proc, on_stderr)
+        try:
+            stdout, stderr = prompt.client_output(proc, on_stderr)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            raise _screen_run_failure(
+                remembered=remembered, portal=portal_status, stop=stop_status, private=bool(private), stdout=""
+            ) from None
         # The legacy runner prints this exact literal after releasing inputs.
         if "Freefall input interrupted" in stderr.splitlines() or "stopped: Esc pressed twice" in stdout.splitlines():
             raise RequestInterrupted("Stopped.")
@@ -1205,15 +1285,15 @@ def ask_screen(
         if failure:
             raise RequestError(failure)
         if proc.returncode:
-            if remembered and portal_status in {"choose", "restoring"}:
-                raise RequestError("Monitor sharing was declined or unavailable. Share your monitor and try again.")
-            if remembered and not portal_status:
-                raise RequestError("Remembered screen sharing is unavailable. Check Freefall settings and try again.")
-            raise RequestError("Freefall could not finish. Check the selected window and sharing permissions.")
+            raise _screen_run_failure(
+                remembered=remembered, portal=portal_status, stop=stop_status, private=bool(private), stdout=stdout
+            )
         answer = prompt.answer_text(stdout)
         summary = prompt.command_summary(stdout, bool(private))
         if not answer and summary == "Freefall returned no answer or commands.":
-            raise RequestError("Freefall did not return an answer or complete a command. Try again.")
+            raise _screen_run_failure(
+                remembered=remembered, portal=portal_status, stop=stop_status, private=bool(private), stdout=stdout
+            )
         return answer or summary
     finally:
         try:
@@ -1566,6 +1646,8 @@ def main(*, acknowledge_input: bool = False) -> int:
         return 0
     except (RequestInterrupted, InputInterrupted) as exc:
         emit("error", str(exc), interrupted=True)
+    except ScreenRunError as exc:
+        emit("error", str(exc), exc.detail, unresolved_navigation_declined=unresolved_declined)
     except RequestError as exc:
         emit("error", str(exc), unresolved_navigation_declined=unresolved_declined)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):

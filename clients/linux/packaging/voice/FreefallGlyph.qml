@@ -16,6 +16,7 @@ Item {
     property Item field: null
     property int markerX: -1
     property int markerY: -1
+    readonly property int appendLimit: 8
 
     function enqueue(pending, parentItem) {
         for (let i = parentItem.children.length - 1; i >= 0; --i)
@@ -96,7 +97,8 @@ Item {
     }
 
     function ready() {
-        if (!engaged || interrupted || !launcher.shown || !launcher.visible || launcher.t < 0.999
+        // Field and result coordinates are still moving until the last animation frame.
+        if (!engaged || interrupted || !launcher.shown || !launcher.visible || launcher.t !== 1
                 || launcher.mode !== 0) return false;
         if (!field) field = textInput();
         const usable = field && field.activeFocus && field.text === expected && launcher.query === expected
@@ -116,6 +118,7 @@ Item {
             ready: settled,
             query: settled ? field.text : "",
             caret: settled ? field.cursorPosition : -1,
+            appendLimit: bridge.appendLimit,
             field: settled ? bounds(field) : [],
             width: launcher.contentItem.width,
             height: launcher.contentItem.height,
@@ -183,7 +186,7 @@ Item {
 
         function append(prefix: string, chunk: string): string {
             if (!bridge.ready() || prefix !== bridge.expected || prefix.length + chunk.length > 64
-                    || chunk.length < 1 || chunk.length > 4 || /[^A-Za-z0-9 ._+&()'-]/.test(chunk))
+                    || chunk.length < 1 || chunk.length > bridge.appendLimit || /[^A-Za-z0-9 ._+&()'-]/.test(chunk))
                 return JSON.stringify({ ok: false, reason: "field or prefix changed" });
             bridge.writing = true;
             try {

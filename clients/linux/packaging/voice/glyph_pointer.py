@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 import os
 import time
@@ -14,10 +15,12 @@ from gestures import (
     Target,
     WINDOW_ADDRESS,
     _cursor,
+    _cursor_snapshot,
     _integer,
     _interpolate,
     _monitor_snapshot,
     _read,
+    _read_hyprctl,
     _rect,
     _transport,
     _window_snapshot,
@@ -26,6 +29,8 @@ from gestures import (
 
 LAUNCHER = "glyph-launcher"
 FREEFALL_LAYERS = {"freefall-voice", "freefall-annotation", "freefall-pointer"}
+_VERIFY_BATCH = "j/monitors ; j/activewindow ; j/layers ; j/cursorpos"
+_JSON_WHITESPACE = " \t\r\n"
 
 
 @dataclass(frozen=True)
@@ -39,9 +44,9 @@ class Layer:
     alpha: float
 
 
-def _layers():
+def _parse_layers(raw):
     layers = []
-    for monitor, state in _read("layers").items():
+    for monitor, state in raw.items():
         for key, entries in state["levels"].items():
             if key not in {"0", "1", "2", "3"} or not isinstance(entries, list):
                 raise ValueError("Unsupported layer layout.")
@@ -73,13 +78,19 @@ def _layers():
     return layers
 
 
-def _foreground():
-    raw = _read("activewindow")
+def _layers():
+    return _parse_layers(_read("layers"))
+
+
+def _parse_foreground(raw):
     return None if raw == {} else _window_snapshot(raw)
 
 
-def _display():
-    monitors = _read("monitors")
+def _foreground():
+    return _parse_foreground(_read("activewindow"))
+
+
+def _parse_display(monitors):
     focused = [monitor for monitor in monitors if monitor.get("focused") is True]
     if len(focused) != 1:
         raise ValueError("Could not identify the focused display.")
@@ -87,6 +98,40 @@ def _display():
     ident = _integer(raw["id"], 0, 2**31 - 1)
     workspace = _integer(raw["activeWorkspace"]["id"], 1, 2**31 - 1)
     return ident, workspace, _monitor_snapshot(monitors, ident, workspace)
+
+
+def _display():
+    return _parse_display(_read("monitors"))
+
+
+def _unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("The compositor returned ambiguous object keys.")
+    return result
+
+
+def _invalid_constant(_value):
+    raise ValueError("The compositor returned nonstandard JSON.")
+
+
+def _decode_batch(output):
+    """Read the four ordered, whitespace-separated replies in a Hyprland batch."""
+    data = output.decode("utf-8").lstrip(_JSON_WHITESPACE)
+    decoder = json.JSONDecoder(object_pairs_hook=_unique_keys, parse_constant=_invalid_constant)
+    snapshots = []
+    position = 0
+    for expected in (list, dict, dict, dict):
+        value, next_position = decoder.raw_decode(data, position)
+        if type(value) is not expected or (next_position < len(data) and data[next_position] not in _JSON_WHITESPACE):
+            raise ValueError("Unexpected Hyprland snapshot reply.")
+        snapshots.append(value)
+        position = next_position
+        while position < len(data) and data[position] in _JSON_WHITESPACE:
+            position += 1
+    if position != len(data):
+        raise ValueError("Unexpected data after the Hyprland snapshot.")
+    return snapshots
 
 
 def _session():
@@ -169,17 +214,20 @@ class Guard:
     def _verify(self, launcher):
         self._check()
         try:
-            if _session() != self._session or _display() != self._display or _foreground() != self._window:
+            if _session() != self._session:
+                raise ValueError("The Hyprland session changed.")
+            monitors, window, raw_layers, raw_cursor = _decode_batch(_read_hyprctl("--batch", _VERIFY_BATCH))
+            if _parse_display(monitors) != self._display or _parse_foreground(window) != self._window:
                 raise ValueError("The display or foreground changed.")
-            layers = _layers()
+            layers = _parse_layers(raw_layers)
             if [item for item in layers if item.namespace == LAUNCHER] != [launcher]:
                 raise ValueError("The launcher changed.")
             if _other_layers(layers) != self._other:
                 raise ValueError("The visible layers changed.")
-            cursor = _cursor()
+            cursor = _cursor_snapshot(raw_cursor)
             if math.dist(cursor, self._expected) > CURSOR_TOLERANCE:
                 raise ValueError("The pointer moved.")
-        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError) as exc:
             raise GestureInterrupted(
                 "Pointer control stopped because the launcher, desktop or cursor changed."
             ) from exc

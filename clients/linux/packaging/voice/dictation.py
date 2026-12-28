@@ -33,6 +33,7 @@ CONTROL_CHARACTERS = "The dictated text contains unsupported control characters.
 UNVERIFIED = "I couldn't verify the complete dictation. Check the field before trying again."
 CARET_UNVERIFIED = "Text inserted. Check the text cursor before dictating again."
 NATIVE_VERIFY_SECONDS = 0.45
+DRAFT_READY_SECONDS = 0.35
 SECURE_APP = re.compile(
     r"terminal|xterm|alacritty|kitty|konsole|foot|wezterm|tilix|"
     r"ghostty|tmux|gnome-console|com\.rastersoft\.terminator|"
@@ -516,7 +517,7 @@ def _named_field(api, label, *, warm=False):
     return window, node, pid, document, lineage, tuple(focused_nodes)
 
 
-def _field_extent(api, target, observed):
+def _field_extent(api, target, observed, *, descend_hits=False):
     from point import bounds, contains
 
     window, field, _, document, lineage, _ = target
@@ -540,6 +541,17 @@ def _field_extent(api, target, observed):
                 return None
     center = x + width // 2, y + height // 2
     hit = viewport.queryComponent().getAccessibleAtPoint(*center, coords)
+    if descend_hits:
+        # GTK containers may return the direct child at this point. Walk only
+        # the proven chain to the chosen field. A hit on a sibling still fails.
+        container = viewport
+        for _ in range(MAX_DEPTH):
+            if hit is None or hit == container or hit == field or hit not in lineage:
+                break
+            container = hit
+            hit = container.queryComponent().getAccessibleAtPoint(*center, coords)
+        if hit == container:
+            return None
     # Providers can return content nested within the field. A sibling,
     # overlay, missing hit or an ancestor alone cannot prove visibility.
     for _ in range(MAX_DEPTH):
@@ -843,6 +855,148 @@ def insert(text: str) -> str | None:
 def insert_guarded(text: str) -> str | None:
     """Allow native input only inside a supervised local input ticket."""
     return _request(text, guarded=True)
+
+
+def _draft_extent(api, target, window):
+    root, field, pid = target
+    document_roles = roles(api, "ROLE_DOCUMENT_WEB", "ROLE_DOCUMENT_FRAME")
+    blocked = roles(api, "ROLE_DIALOG", "ROLE_ALERT", "ROLE_MENU", "ROLE_POPUP_MENU")
+    lineage = []
+    document = None
+    current = field
+    for _ in range(MAX_DEPTH):
+        if current is None or current.getRole() in blocked:
+            return None
+        lineage.append(current)
+        if document is None and current.getRole() in document_roles:
+            document = current
+        if current == root:
+            return _field_extent(api, (root, field, pid, document, lineage, ()), window, descend_hits=True)
+        current = current.parent
+    return None
+
+
+def _empty_draft(field):
+    text = field.queryText()
+    return (
+        type(text.characterCount) is int and text.characterCount == 0 and text.caretOffset == 0 and no_selection(text)
+    )
+
+
+def insert_draft(literal, expected_identity, check) -> bool:
+    """Commit a printable draft once into the empty field of an approved new window."""
+    import preferences
+    import text_input
+    from freefall_voice import SessionLockCheck, voice_screen_requested
+
+    if (
+        not isinstance(literal, str)
+        or not literal.strip()
+        or len(literal) > text_input.MAX_TEXT
+        or not literal.isprintable()
+        or not isinstance(expected_identity, tuple)
+        or len(expected_identity) != 3
+        or not isinstance(expected_identity[0], str)
+        or type(expected_identity[1]) is not int
+        or type(expected_identity[2]) is not int
+        or not callable(check)
+    ):
+        return False
+    if not voice_screen_requested() or not preferences.load()["reviewed_gestures"]:
+        return False
+    try:
+        import pyatspi
+    except ImportError:
+        return False
+
+    address, pid, started = expected_identity
+    lock = SessionLockCheck()
+
+    def foreground():
+        observed = _window(pid, lock)
+        if observed is None or observed[0][:2] != (pid, address.casefold()) or observed[1] != started:
+            return None
+        return observed
+
+    deadline = time.monotonic() + DRAFT_READY_SECONDS
+    while True:
+        check()
+        try:
+            expected = foreground()
+            if expected is None or PRIVATE_FRAME.search(expected[0][3]):
+                return False
+            target = active_target(pyatspi, diagnose=True)
+            if target is not None:
+                field = target[1]
+                if target[2] != pid or not _empty_draft(field) or _field_length_error(field, 0, literal):
+                    return False
+                extent = _draft_extent(pyatspi, target, expected)
+                if extent is None or not _field_uncovered(expected, extent):
+                    return False
+                break
+        except Exception:
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.025)
+
+    cancelled = None
+
+    def consent():
+        nonlocal cancelled
+        try:
+            check()
+        except Exception as exc:
+            cancelled = exc
+            raise
+
+    def ready():
+        consent()
+        try:
+            if (
+                not voice_screen_requested()
+                or not preferences.load()["reviewed_gestures"]
+                or foreground() != expected
+                or active_target(pyatspi, diagnose=True) != target
+                or _draft_extent(pyatspi, target, expected) != extent
+                or not _field_uncovered(expected, extent)
+                or not _empty_draft(field)
+                or _field_length_error(field, 0, literal)
+                or foreground() != expected
+            ):
+                return False
+        except Exception:
+            return False
+        consent()
+        return True
+
+    try:
+        if not text_input.send(literal, ready):
+            return False
+        deadline = time.monotonic() + NATIVE_VERIFY_SECONDS
+        size = len(literal)
+        while time.monotonic() < deadline:
+            current = foreground()
+            if (
+                current is None
+                or _window_identity(current) != _window_identity(expected)
+                or active_target(pyatspi, diagnose=True) != target
+            ):
+                return False
+            after = field.queryText()
+            if after.characterCount == size and after.caretOffset == size and no_selection(after):
+                if after.getText(0, size) != literal or active_target(pyatspi, diagnose=True) != target:
+                    return False
+                current = foreground()
+                return current is not None and _window_identity(current) == _window_identity(expected)
+            time.sleep(0.025)
+    except Exception:
+        # The helper may have committed. Never retry a draft.
+        pass
+    finally:
+        if cancelled is not None:
+            raise cancelled
+    return False
 
 
 if __name__ == "__main__":

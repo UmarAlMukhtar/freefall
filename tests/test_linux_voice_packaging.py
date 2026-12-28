@@ -22,6 +22,7 @@ MODULES = (
     "conversation.py",
     "desktop_turn.py",
     "dictation.py",
+    "draft_request.py",
     "freefall_voice.py",
     "gesture_review.py",
     "gestures.py",

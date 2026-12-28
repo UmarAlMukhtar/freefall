@@ -31,7 +31,9 @@ def peer(monkeypatch, tmp_path):
             settings.update(visible=True, engaged=True)
         elif method == "append":
             prefix, chunk = args
-            assert prefix == settings["query"] and 1 <= len(chunk) <= 4
+            assert prefix == settings["query"] and 1 <= len(chunk) <= settings.get("appendLimit", 4)
+            if prefix and settings["fault"] == "refuse_late":
+                return {"ok": False}
             settings["query"] += "x" if settings["fault"] == "readback" else chunk
         elif method == "mark":
             return {"ok": True}
@@ -39,6 +41,10 @@ def peer(monkeypatch, tmp_path):
             settings.update(visible=False, engaged=False)
         if not settings["engaged"]:
             return {"shown": settings["visible"], "engaged": False}
+        if method == "inspect" and settings.get("unsettled_reads", 0):
+            assert settings["query"] == ""
+            settings["unsettled_reads"] -= 1
+            return {"shown": True, "engaged": True, "ready": False}
         field_y = 90
         if settings["query"]:
             if settings["fault"] == "tiny_field_drift":
@@ -56,6 +62,7 @@ def peer(monkeypatch, tmp_path):
             "height": 768,
             "results": results,
             "interrupted": settings["clicked"],
+            **({"appendLimit": settings["appendLimit"]} if "appendLimit" in settings else {}),
         }
 
     class Guard:
@@ -98,14 +105,16 @@ def peer(monkeypatch, tmp_path):
     return calls, results, settings
 
 
-def run(check=lambda: None, observe=None):
+def run(check=lambda: None, observe=None, remember_window=None, before_activate=None, name="Editor"):
     return launcher.launch(
         "org.example.Editor.desktop",
-        "Editor",
+        name,
         {"editor"},
         check=check,
         progress=lambda text: None,
         observe=observe,
+        remember_window=remember_window,
+        before_activate=before_activate,
     )
 
 
@@ -119,6 +128,69 @@ def test_click_follows_exact_search_and_foreground_verification(peer):
     ]
     assert [call for call in calls if call[0] == "click"] == [("click", (316, 216))]
     assert calls[-1] == ("release",)
+
+
+@pytest.mark.parametrize(("capability", "chunk_size"), [(None, 4), (8, 8)])
+def test_long_name_respects_advertised_or_legacy_chunk_limit(peer, capability, chunk_size):
+    calls, results, settings = peer
+    name = "Editor for Python Projects 2026"
+    results[0]["name"] = name
+    if capability is not None:
+        settings["appendLimit"] = capability
+    assert run(name=name) is True
+    assert [call for call in calls if call[0] == "append"] == [
+        ("append", name[:index], name[index : index + chunk_size]) for index in range(0, len(name), chunk_size)
+    ]
+
+
+def test_advertised_limit_does_not_batch_short_search_into_one_input(peer):
+    calls, _, settings = peer
+    settings["appendLimit"] = 8
+    assert run() is True
+    assert [call for call in calls if call[0] == "append"] == [
+        ("append", "", "Ed"),
+        ("append", "Ed", "it"),
+        ("append", "Edit", "or"),
+    ]
+
+
+@pytest.mark.parametrize("invalid_limit", [0, 9, True, "8", None])
+def test_invalid_advertised_limit_disables_typing(peer, invalid_limit):
+    calls, _, settings = peer
+    settings["appendLimit"] = invalid_limit
+    with pytest.raises(ValueError):
+        run()
+    assert calls == [("inspect",), ("begin",), ("release",)]
+
+
+@pytest.mark.parametrize("late_failure", ["refuse_late", "interrupted"])
+def test_partial_extended_search_cannot_click_or_retry(peer, late_failure):
+    calls, results, settings = peer
+    name = "Editor for Python Projects 2026"
+    results[0]["name"] = name
+    settings.update(appendLimit=8, fault=late_failure)
+
+    def check():
+        if late_failure == "interrupted" and ("append", "", name[:8]) in calls:
+            raise launcher.glyph_pointer.GestureInterrupted("Interrupted.")
+
+    expected_error = launcher.glyph_pointer.GestureInterrupted if late_failure == "interrupted" else ValueError
+    with pytest.raises(expected_error):
+        run(check=check, name=name)
+    expected = [("append", "", name[:8])]
+    if late_failure == "refuse_late":
+        expected.append(("append", name[:8], name[8:16]))
+    assert [call for call in calls if call[0] == "append"] == expected
+    assert not any(call[0] in {"mark", "click"} for call in calls)
+    assert calls[-1] == ("release",)
+
+
+def test_search_waits_for_ready_field_before_typing(peer, monkeypatch):
+    calls, _, settings = peer
+    settings["unsettled_reads"] = 2
+    monkeypatch.setattr(launcher.time, "sleep", lambda _: None)
+    assert run() is True
+    assert calls[:6] == [("inspect",), ("begin",), ("inspect",), ("inspect",), ("inspect",), ("append", "", "Ed")]
 
 
 @pytest.mark.parametrize("fault", ["tiny_field_drift", "moved_field"])
@@ -202,12 +274,14 @@ def test_failed_focus_verification_does_not_click_again(peer, monkeypatch):
     calls, _, settings = peer
     settings["fault"] = "focus"
     ticks = iter(range(100))
+    remembered = []
     monkeypatch.setattr(launcher.time, "monotonic", lambda: next(ticks))
     monkeypatch.setattr(launcher.time, "sleep", lambda _: None)
     with pytest.raises(ValueError):
-        run()
+        run(remember_window=remembered.append, before_activate=lambda: None)
     assert [call for call in calls if call[0] == "click"] == [("click", (316, 216))]
     assert calls[-1] == ("release",)
+    assert remembered == []
 
 
 def test_slow_foreground_verification_uses_observe_only_after_click(peer, monkeypatch):
@@ -233,3 +307,63 @@ def test_slow_foreground_verification_uses_observe_only_after_click(peer, monkey
     assert len(foreground_reads) == 3
     assert len(observations) >= 4
     assert [call for call in calls if call[0] == "click"] == [("click", (316, 216))]
+
+
+def test_remember_window_receives_only_the_attested_identity(peer, monkeypatch):
+    calls, _, settings = peer
+    identity = ("0x456", 2156, 323)
+    remembered = []
+
+    def actual_identity(window, keys):
+        assert window == "activewindow" and keys == {"editor"}
+        assert settings["clicked"]
+        return identity
+
+    monkeypatch.setattr(launcher.local_actions, "_window_identity", actual_identity)
+
+    def before_activate():
+        assert calls[-1][0] == "mark"
+        assert not settings["clicked"]
+        calls.append(("before_activate",))
+
+    assert run(remember_window=remembered.append, before_activate=before_activate) is True
+    assert remembered == [identity]
+    assert calls.count(("before_activate",)) == 1
+    assert [call for call in calls if call[0] == "click"] == [("click", (316, 216))]
+
+
+@pytest.mark.parametrize("later", [("0x457", 2156, 323), None])
+def test_remember_window_refuses_foreground_switch(peer, monkeypatch, later):
+    calls, _, _ = peer
+    observations = iter([("0x456", 2156, 323), later])
+    remembered = []
+    monkeypatch.setattr(launcher.local_actions, "_window_identity", lambda window, keys: next(observations))
+    with pytest.raises(ValueError):
+        run(remember_window=remembered.append, before_activate=lambda: None)
+    assert remembered == []
+    assert [call for call in calls if call[0] == "click"] == [("click", (316, 216))]
+    assert calls[-1] == ("release",)
+
+
+def test_draft_requires_both_validation_callbacks(peer):
+    calls, _, _ = peer
+    with pytest.raises(ValueError):
+        run(remember_window=lambda _: None)
+    with pytest.raises(ValueError):
+        run(before_activate=lambda: None)
+    assert calls == []
+
+
+def test_matching_window_appearing_during_search_prevents_draft_activation(peer):
+    calls, _, _ = peer
+    remembered = []
+
+    def existing_window():
+        assert calls[-1][0] == "mark"
+        raise launcher.glyph_pointer.GestureInterrupted("Another matching window appeared during search.")
+
+    with pytest.raises(launcher.glyph_pointer.GestureInterrupted):
+        run(remember_window=remembered.append, before_activate=existing_window)
+    assert remembered == []
+    assert not any(call[0] == "click" for call in calls)
+    assert calls[-1] == ("release",)

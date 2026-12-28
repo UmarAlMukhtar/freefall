@@ -195,15 +195,19 @@ def test_decline_reports_monitor_unavailable(marker, native):
     native.lines.append("Freefall voice screen: choose")
     native.response.returncode = 1
     native.response.stdout = ""
-    with pytest.raises(hosted.RequestError, match="declined or unavailable"):
+    with pytest.raises(hosted.ScreenRunError, match="couldn't confirm a sharing grant") as error:
         hosted.ask_screen("What is on my screen?")
+    assert error.value.stage == "picker_unconfirmed"
+    assert "declined or unavailable" in error.value.detail
 
 
 def test_unavailable_native_reports_failure(marker, native):
     native.response.returncode = 1
     native.response.stdout = ""
-    with pytest.raises(hosted.RequestError, match="Remembered screen sharing is unavailable"):
+    with pytest.raises(hosted.ScreenRunError, match="ended without reporting its stage") as error:
         hosted.ask_screen("Press two", "pid:42")
+    assert error.value.stage == "screen_stage_unknown"
+    assert "Check the app" in error.value.detail
 
 
 def test_disabled_marker_uses_private_app_and_removes_inherited_env(marker, native):
